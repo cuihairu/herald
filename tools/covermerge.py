@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-"""covermerge：把 main() 子进程口径的覆盖数据合并进门禁 profile。
+"""covermerge: merge main() subprocess coverage data into the gate profile.
 
-Herald 的三个进程入口（cmd/heraldd、examples/quickstart、worker-sdk/go/example）
-的 main() 只能由 OS 启动进程调用，`go test` profile 里永远是零块。三个包的
-TestMainProcessSuccessPath 用 `go build -cover` 子进程真实运行了 main 成功路径，
-并把子进程的 textfmt 转储持久化到 $HERALD_MAIN_COVERDIR。本工具把这些实测
-计数合并回主 profile：入口块从「登记豁免」升级为「真实非零」，不是算出来的。
+Herald's three process entry files (cmd/heraldd, examples/quickstart,
+worker-sdk/go/example) have their main() invoked only by OS-launched processes,
+so their blocks are always zero in a `go test` profile. The
+TestMainProcessSuccessPath in each package runs the main success path for real
+in a `go build -cover` subprocess and persists the subprocess textfmt dump to
+$HERALD_MAIN_COVERDIR. This tool merges those measured counts back into the main
+profile: entry blocks move from "registered exemption" to "genuinely non-zero" —
+measured, not computed.
 
-防假绿（防空报告）约定，全部硬失败而不是警告：
+Anti-false-green (anti-empty-report) contract: all violations are hard failures,
+not warnings:
 
-1. 每个 --expect 入口（`<import路径>`）必须在合并结果中存在，且文件 basename
-   必须是 main.go —— 入口文件按 basename 识别，不按行号硬编码；
-2. 每个 child 转储至少含一个非零计数块 —— 空 dump / GOCOVERDIR 没写出文件
-   不能被静默跳过；
-3. 每个 --expect 入口在 child 转储中至少有一个非零块 —— 子进程真的执行到了
-   入口文件的代码；
-4. child 转储中出现的块必须存在于主 profile —— 两边工具链/代码不一致时块集
-   漂移，宁可失败也不能拼出一份口径不明的 profile。
+1. Every --expect entry (`<import path>`) must exist in the merged result, and
+   its file basename must be main.go — entry files are identified by basename,
+   never by hard-coded line numbers;
+2. Every child dump must contain at least one non-zero count block — an empty
+   dump / GOCOVERDIR that wrote no files must not be silently skipped;
+3. Every --expect entry must have at least one non-zero block in a child dump —
+   the subprocess must actually have reached the entry file's code;
+4. Blocks present in a child dump must exist in the main profile — block-set
+   drift means the toolchains/code disagree; better to fail than to assemble a
+   profile of unclear contract.
 
-用法（仓库根目录）：
+Usage (repository root):
 
-    # 路径必须绝对：go test 以各包源码目录为测试二进制的 cwd，
-    # 相对路径会把 dump 打散到各包目录下。
+    # Paths must be absolute: go test runs each test binary with the package's
+    # source directory as cwd, so relative paths scatter dumps across package dirs.
     export HERALD_MAIN_COVERDIR="$PWD/build/maincover"
     go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
     python3 tools/covermerge.py coverage.out build/maincover/*.cov \\
@@ -36,7 +42,7 @@ import re
 import sys
 from pathlib import Path
 
-# profile 行：path:startLine.startCol,endLine.endCol numStmts count
+# profile line: path:startLine.startCol,endLine.endCol numStmts count
 BLOCK = r"^(?P<path>.+?):(?P<sl>\d+)\.(?P<sc>\d+),(?P<el>\d+)\.(?P<ec>\d+) (?P<stmts>\d+) (?P<count>\d+)$"
 
 
@@ -45,8 +51,9 @@ def key(m):
 
 
 def parse(profile: Path):
-    """返回 (mode, {key: (numStmts, count)})；同键重复行取 max count
-    （同一块会被多个包的 -coverpkg 测试二进制各报告一次）。"""
+    """Return (mode, {key: (numStmts, count)}); duplicate lines for a key take
+    the max count (the same block is reported once per package's -coverpkg test
+    binary)."""
     mode = None
     blocks: dict[tuple, tuple[int, int]] = {}
     for line in profile.read_text(encoding="utf-8").splitlines():
@@ -87,11 +94,11 @@ def main() -> int:
     for cp in args.child_profiles:
         cmode, child = parse(Path(cp))
         nonzero = {k for k, (_, c) in child.items() if c > 0}
-        # 防假绿 2：空 dump（GOCOVERDIR 没写出数据）不能静默通过。
+        # anti-false-green 2: an empty dump (GOCOVERDIR wrote no data) must not pass silently.
         if not nonzero:
             raise SystemExit(f"covermerge: {cp} has no non-zero blocks — "
                              "child process data missing or empty; refusing to merge")
-        # 防假绿 4：块集漂移说明两边工具链/代码不一致。
+        # anti-false-green 4: block-set drift means the toolchains/code disagree.
         unknown = set(child) - set(merged)
         if unknown:
             sample = sorted(unknown)[0]
@@ -104,7 +111,8 @@ def main() -> int:
         print(f"covermerge: merged {cp} (mode {cmode}): {len(child)} blocks, "
               f"{len(nonzero)} non-zero")
 
-    # 防假绿 1 + 3：入口文件按 basename 识别，且必须被子进程数据真实覆盖到。
+    # anti-false-green 1 + 3: identify entry files by basename and require real
+    # coverage by subprocess data.
     for expect in args.expect:
         if posixpath.basename(expect) != "main.go":
             raise SystemExit(f"covermerge: --expect {expect} is not a main.go by basename")
@@ -129,7 +137,7 @@ def main() -> int:
 
 
 def nonzero_union(child_paths, expect):
-    """所有 child 转储中，属于 expect 入口文件的非零块集合。"""
+    """The set of non-zero blocks belonging to the expect entry file across all child dumps."""
     result = set()
     for cp in child_paths:
         for line in Path(cp).read_text(encoding="utf-8").splitlines():

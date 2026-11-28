@@ -15,7 +15,7 @@ function m.on_commit()
 	luci.sys.call("/etc/init.d/herald restart >/dev/null 2>&1")
 end
 
--- 服务运行参数。
+-- Service runtime parameters.
 s = m:section(NamedSection, "general", "general", translate("服务"))
 s.addremove = false
 
@@ -58,7 +58,7 @@ o.default = "/etc/herald/config.yaml"
 o.rmempty = false
 o.description = translate("高级模式使用的完整配置文件（升级包不覆盖）")
 
--- Telegram 通道（核心通知面最小字段）。
+-- Telegram channel (minimal fields for the core notification plane).
 t = m:section(NamedSection, "telegram", "telegram", translate("Telegram 通道"))
 t.addremove = false
 
@@ -73,7 +73,8 @@ o.description = translate("@BotFather 签发，形如 123456:ABC-DEF…")
 o = t:option(Value, "chat_id", translate("Chat ID"))
 o.description = translate("投递目标会话/群组 ID")
 
--- config.yaml 直编逃生口（round-trip：仅保存时写文件，绝不自动改写）。
+-- Direct config.yaml editing escape hatch (round-trip: only writes the file on
+-- save, never rewrites it automatically).
 a = m:section(NamedSection, "general", "general", translate("完整配置 (config.yaml)"))
 a.addremove = false
 

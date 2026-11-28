@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""零块核对器：Herald 覆盖率验收工具。
+"""Zero-block checker: Herald coverage acceptance tool.
 
-解析 Go coverprofile，按 (文件, 块) 聚合取各测试二进制报告的 max count
-（同一块会被多个包的测试各报告一次，不聚合就会误判），列出真实的零计数块，
-并按两种豁免通道分类：
-1. 源码就地注释：块起始行上方 7 行加块体内 2 行含定性关键词
-   （Defensive / Unreachable / not callable / Coverage note，大小写不敏感，
-   跨行注释规范化后匹配）；
-2. KNOWN_UNCOVERABLE.md 登记：条目格式 `- <import路径>:<行> — 原因`（路径与行写在反引号内）。
+Parses a Go coverprofile, aggregates by (file, block) taking the max count
+reported by each test binary (the same block is reported once per package's
+tests; without aggregation the verdict is wrong), lists the genuinely
+zero-count blocks, and classifies them into two exemption channels:
+1. In-place source annotation: the 7 lines above the block's start line plus
+   2 lines inside the block contain a qualifying keyword
+   (Defensive / Unreachable / not callable / Coverage note, case-insensitive,
+   matched after normalizing comments across lines);
+2. KNOWN_UNCOVERABLE.md registration: entry format
+   `- <import path>:<line> — reason` (path and line inside backticks).
 
-两者皆无的零块为未定性，退出码 1。
+A zero block with neither is unadjudicated and exits 1.
 
---gate N：在 GREEN 之上追加门禁——「排除 KNOWN_UNCOVERABLE 登记块后的等效
-语句覆盖率 ≥ N」。等效覆盖率 = (总语句 − 全部零块语句) / (总语句 − 登记零块
-语句)，即登记块从分子分母同时剔除（与台账「排除登记项后 100%」的声明同一
-口径）；就地注释块不剔除，想维持 --gate 100 必须补测或进台账。用法（仓库根目录）：
+--gate N: adds a gate on top of GREEN — "equivalent statement coverage after
+excluding blocks registered in KNOWN_UNCOVERABLE must be >= N". Equivalent
+coverage = (total statements - all zero-block statements) / (total statements -
+registered zero-block statements), i.e. registered blocks are removed from both
+numerator and denominator (the same contract as the ledger's "100% after
+excluding registered items"); in-place annotated blocks are not excluded — to
+hold --gate 100 you must add a test or register in the ledger.
+Usage (repository root):
 
     go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
     python3 tools/zero_check.py coverage.out --gate 100
@@ -60,11 +67,13 @@ def main() -> int:
                 mod = line.split()[1]
                 break
 
-    # (文件, 起.列, 止.列) -> [max count, numStmts]。key 必须是完整块区间：
-    # 单行 if 的条件块与分支体块起始行相同（`x.go:71.8,71.48` 条件与
-    # `x.go:71.48,74.3` 分支体），只按起始行聚合取 max，恒被走过的条件块
-    # 会把同起始行的零块掩盖成非零，把真缺口藏出门禁。
-    # 与 tools/covermerge.py 同口径。
+    # (file, start.col, end.col) -> [max count, numStmts]. The key must be the
+    # full block span: a one-line if's condition block and branch-body block
+    # share a start line (`x.go:71.8,71.48` condition vs `x.go:71.48,74.3`
+    # branch body); aggregating by start line alone and taking max lets the
+    # always-traversed condition block mask a same-start-line zero block as
+    # non-zero, hiding a real gap from the gate.
+    # Same contract as tools/covermerge.py.
     blocks: dict[tuple[str, str, str, str, str], list[int]] = collections.defaultdict(lambda: [0, 0])
     pat = re.compile(r"^(.+?):(\d+)\.(\d+),(\d+)\.(\d+) (\d+) (\d+)$")
     for line in prof.read_text(encoding="utf-8").splitlines():
@@ -79,10 +88,13 @@ def main() -> int:
         blocks[key][1] = max(blocks[key][1], int(m.group(6)))
 
     ledger = load_ledger(root)
-    # 台账与就地注释窗口仍按 (文件, 起始行) 匹配；共享起始行的零块去重即可。
-    # 语句数合计则必须回到完整块区间：zero 里的二元组拿去查五元组键的
-    # blocks 会全部静默 miss（defaultdict 还会顺手插进 (0, 0) 假条目），
-    # 门禁的分母分子双双归零、恒报 100% 假绿——就是这么坏过。
+    # Ledger and in-place annotation windows still match by (file, start line);
+    # zero blocks sharing a start line are simply deduplicated. Statement totals,
+    # however, must go back to the full block span: looking up the 2-tuples in
+    # `zero` against the 5-tuple keys of `blocks` silently misses every time
+    # (defaultdict even inserts fake (0, 0) entries), driving both gate numerator
+    # and denominator to zero and always reporting 100% false green — this is
+    # exactly how it broke before.
     zero = sorted({(k[0], int(k[1])) for k, (c, _) in blocks.items() if c == 0})
     zero_full = {k for k, (c, _) in blocks.items() if c == 0}
     unknown, exempted = [], []
@@ -123,7 +135,7 @@ def main() -> int:
         equivalent = 100.0 * (denominator - (zero_stmts - excluded)) / denominator if denominator else 100.0
         print(f"equivalent stmt coverage (ledger blocks excluded): "
               f"{equivalent:.2f}%  (gate: >= {args.gate:g}%)")
-        # 浮点安全：99.99999 与 100 的比较误差收敛到 0.005 个百分点内。
+        # Float safety: keep the 99.99999 vs 100 comparison error within 0.005 pp.
         if equivalent + 0.005 < args.gate:
             print("--- GATE FAILED: equivalent coverage below gate. Test the gap, or register "
                   f"justified blocks in {LEDGER} (in-place annotation alone does not count "
