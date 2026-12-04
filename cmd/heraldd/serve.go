@@ -185,23 +185,18 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 	})
 
 	// Credential store (optional): dashboard-minted API keys and rotated
-	// password hashes persist across restarts, and — via store.dsn
-	// (APP-M1-07, design §3.0) — the same database carries the whole app
-	// platform. store.dsn wins whenever set; auth.store_path stays the
-	// legacy sqlite fallback so existing deployments keep booting. With
-	// both configured the DSN owns the process and the sqlite path is
-	// logged-and-ignored: owner identity must not fork across two stores.
+	// password hashes persist in the backend BackendSQL resolves —
+	// store.dialect picks postgres or sqlite and store.dsn the connection
+	// target, with the legacy auth.store_path file as the sqlite fallback
+	// (APP-M1-07, design §3.0). Via store.dsn the same database carries
+	// the whole app platform. With both sqlite paths set the DSN owns the
+	// process and the legacy file is logged-and-ignored: owner identity
+	// must not fork across two stores.
 	var credStore *store.DB
-	switch {
-	case cfg.Store.DSN != "":
-		dialect, derr := store.ParseDialect(cfg.Store.Dialect)
-		if derr != nil {
-			logger.Error("invalid store dialect", "dialect", cfg.Store.Dialect, "error", derr)
-			return deps.fail()
-		}
-		cs, oerr := store.OpenDialect(dialect, cfg.Store.DSN)
+	if dialect, dsn, ok := store.BackendSQL(cfg.Store.Dialect, cfg.Store.DSN, cfg.Auth.StorePath); ok {
+		cs, oerr := store.OpenDialect(dialect, dsn)
 		if oerr != nil {
-			logger.Error("failed to open store", "dialect", dialect, "error", oerr)
+			logger.Error("failed to open credential store", "dialect", string(dialect), "error", oerr)
 			return deps.fail()
 		}
 		cs.SetMaxOpenConns(cfg.Store.MaxOpenConns)
@@ -209,19 +204,12 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		a.SetPasswordStore(cs)
 		a.SetAPIKeyHashes(cs)
 		credStore = cs
-		if cfg.Auth.StorePath != "" {
+		// The DSN itself may carry a password, so the log names the
+		// backend only.
+		logger.Info("credential store opened", "dialect", string(dialect))
+		if cfg.Store.DSN != "" && cfg.Auth.StorePath != "" {
 			logger.Warn("auth.store_path ignored: store.dsn owns the credential store", "path", cfg.Auth.StorePath)
 		}
-	case cfg.Auth.StorePath != "":
-		cs, err := store.Open(cfg.Auth.StorePath)
-		if err != nil {
-			logger.Error("failed to open credential store", "path", cfg.Auth.StorePath, "error", err)
-			return deps.fail()
-		}
-		deps.closers = append(deps.closers, func() { _ = cs.Close() })
-		a.SetPasswordStore(cs)
-		a.SetAPIKeyHashes(cs)
-		credStore = cs
 	}
 
 	// First-boot credential mirror (APP-M1-07): config-seeded admins get

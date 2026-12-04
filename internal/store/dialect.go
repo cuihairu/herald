@@ -41,6 +41,42 @@ func ParseDialect(raw string) (Dialect, error) {
 	}
 }
 
+// BackendSQL resolves the backend a config selects, centralising the
+// precedence rules (APP-M1-07): the dialect decides the backend, and on
+// sqlite the store.dsn path wins over legacyPath (the legacy
+// auth.store_path). A dialect of "" or "sqlite" with neither path set is
+// not a misconfiguration but "no credential store": the face then stays
+// process-local and answers 503, which is the pre-M1 behaviour a
+// zero-config deployment expects.
+//
+// The dialect string is canonicalised here so a config-level trim and the
+// open-time parse never disagree. ok is false for a dialect that
+// ParseDialect refuses, and for postgres without a DSN.
+func BackendSQL(dialect, dsn, legacyPath string) (Dialect, string, bool) {
+	d, err := ParseDialect(dialect)
+	if err != nil {
+		return "", "", false
+	}
+	if d == DialectPostgres {
+		dsn = strings.TrimSpace(dsn)
+		// A postgres backend without a DSN has nothing to connect to; the
+		// dialect is reported empty too, so a caller cannot pass a
+		// half-resolved pair straight into OpenDialect.
+		if dsn == "" {
+			return "", "", false
+		}
+		return d, dsn, true
+	}
+	path := strings.TrimSpace(dsn)
+	if path == "" {
+		path = strings.TrimSpace(legacyPath)
+	}
+	if path == "" {
+		return "", "", false
+	}
+	return d, path, true
+}
+
 // pgDriver is the postgres driver-name seam (same rationale as sqliteDriver).
 var pgDriver = "pgx"
 

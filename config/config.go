@@ -706,7 +706,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("store.dialect %q is invalid (want sqlite or postgres)", c.Store.Dialect)
 	}
 	if c.Store.Dialect == "postgres" && c.Store.DSN == "" {
-		return fmt.Errorf("store.dialect postgres requires a non-empty store.dsn")
+		return fmt.Errorf("store.dialect postgres requires store.dsn")
+	}
+	if unresolvedEnv(c.Store.DSN) {
+		return fmt.Errorf("store.dsn %q is an unresolved environment reference; set the variable or configure a literal DSN", c.Store.DSN)
 	}
 	if c.Store.MaxOpenConns < 0 {
 		return fmt.Errorf("store.max_open_conns %d is negative", c.Store.MaxOpenConns)
