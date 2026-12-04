@@ -350,7 +350,7 @@ brief:
 | M9 iOS 客户端 | `apps/ios`：Swift + SwiftUI；APNs；功能同 M8 | M7 |
 | M10 鸿蒙客户端 | `apps/harmony`：ArkTS + ArkUI（HarmonyOS NEXT 纯血）；Push Kit；功能同 M8 | M7 |
 
-每个里程碑验收 = 功能走查 + `go test ./...` 全绿 + dashboard 对应页面真机截图；移动端里程碑（M8-M10）验收 = 真机安装包安装 + 登录收推送 + 列表/统计页截图。
+每个里程碑验收 = 功能走查 + `go test ./...` 全绿 + dashboard 对应页面真机截图；移动端里程碑验收 = **Android/鸿蒙模拟器**跑通登录收推送 + 列表/统计页模拟器截图（iOS 无 CI，用户真机自验）。
 
 ---
 
@@ -369,10 +369,10 @@ apps/                      # 移动端（原生三端，每端独立工程）
 ```
 
 - `apps/` 与 `apps-sdk/`（服务端 Go 集成 SDK）职责不同、互不引用；README 注明避免混淆。
-- Go CI 零改动（`go build ./...` 天然忽略非 Go 目录）；三端各挂独立 CI job，照 `dashboard/` 先例（`working-directory` 隔离）：
-  - android：GitHub Actions ubuntu（`./gradlew assembleDebug test`）
-  - ios：macOS runner（`xcodebuild test`，注意计费高于 ubuntu）
-  - harmony：**自托管 runner**（fleet 的 Windows 机装 DevEco CLI，`hvigorw assembleHap`；GitHub 无预装鸿蒙工具链）
+- Go CI 零改动（`go build ./...` 天然忽略非 Go 目录）；三端 CI 接线（用户令 2026-12-04：iOS 不做 CI 测试，Android/鸿蒙用模拟器/模拟器跑测试）：
+  - android：GitHub Actions ubuntu（`./gradlew assembleDebug`）+ **Android Emulator** 跑 instrumented test（connectedDebugAndroidTest）
+  - ios：**不做 CI 测试**（无 mac runner 需求时仅本机 Xcode 本地验证；构建/发布由用户手工触发，不占 CI 腿）
+  - harmony：**自托管 runner**（fleet 的 Windows 机装 DevEco CLI，`hvigorw assembleHap`）+ **HarmonyOS 模拟器/Emulator** 跑测试（DevEco 自带）；GitHub 无预装鸿蒙工具链
 
 ### 三端技术栈与推送通道
 
