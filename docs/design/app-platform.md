@@ -131,54 +131,114 @@ User（console 注册/登录；bcrypt + JWT，复用 core/auth）
 
 ---
 
-## 3. 数据：历史落库（7 天）
+## 3. 数据：历史落库（7 天，PostgreSQL）
+
+### 3.0 存储选型（用户令 2026-12-04：数据库改为 PostgreSQL，至少支持）
+
+- **目标库：PostgreSQL**（默认与推荐）。凭据（apps/app_secrets/users）、事件与投递历史、清理水位全部落 PG。
+- **sqlite 保留为嵌入式兜底**（零配置单机跑通），通过驱动接缝切换，与现有 `store.Open` 的 `sqliteDriver` 接缝同构：
+  ```go
+  // internal/store 已有 driver seam（store.go:70 sqliteDriver var），
+  // 扩展为: store.Open(dialect, dsn) —— dialect: "postgres" | "sqlite"
+  // 迁移 SQL 按 dialect 分文件: migrations_postgres.sql / migrations_sqlite.sql
+  ```
+- **方言差异处置**（迁移里实际用到的差异点）：
+  | 项 | sqlite（现状） | PostgreSQL（目标） |
+  |---|---|---|
+  | 时间 | `INTEGER` unix 秒 | `TIMESTAMPTZ`（读写在扫描层转换）或统一 `BIGINT` unix 秒（**采用**：两侧皆 `BIGINT`，零方言转换） |
+  | 主键 | `TEXT PRIMARY KEY` | `TEXT PRIMARY KEY`（一致） |
+  | 布尔 | `INTEGER 0/1` | `BOOLEAN`（扫描层 `int` ↔ `bool` 各自映射） |
+  | 连接池 | `SetMaxOpenConns(1)` + busy_timeout | 默认池（MaxOpen 10）+ `pool_max_conns` |
+  | JSON 列 | `TEXT` 存 json 串 | `JSONB`（scopes/policies 查询友好） |
+- **依赖**：`pgx/v5/pgxpool`（stdlib 兼容模式可直接配 `database/sql`，最小侵入）；sqlite 驱动 modernc（现有）不动。
+- **配置**：
+  ```yaml
+  store:
+    dialect: postgres            # postgres | sqlite
+    dsn: postgres://herald:***@localhost:5432/herald?sslmode=disable
+  ```
+  dsn 为空且 dialect=sqlite 时回退现行为（`auth.store_path`），存量部署零迁移成本。
+- **不做**的：跨库 ORM（继续手写 SQL）；双写/在线换库工具（新部署选 PG，存量 sqlite 用户停机窗口用 pgloader 自迁）。
 
 ### 3.1 决策
 
 - **保留期默认 7 天**（用户拍板），配置项 `history.retention_days`，过期由每日清理 job 删除。
-- 内存环形缓冲（logstore/deliverystore）保留，定位**热窗口**；sqlite 为**历史真源**。
+- 内存环形缓冲（logstore/deliverystore）保留，定位**热窗口**；PG 为**历史真源**。
 - 写路径：投递状态终态（success/failed/dead）时异步落库（带缓冲 channel + 单写协程），不阻塞投递主链；进程退出前 flush 尽力而为。
+- 清理 job 在 PG 用 `DELETE ... WHERE created_at < $1` 分批（LIMIT 5000 循环），sqlite 同逻辑；`cleanup_state` 水位防重扫。
 
-### 3.2 表（sqlite，internal/store 迁移续写）
+### 3.2 表（PostgreSQL 方言；sqlite 兜底版同步维护，差异仅 BOOLEAN↔INTEGER、JSONB↔TEXT）
 
 ```sql
-app_secrets(        -- §2.1 凭证（哈希落库，双 key 轮换）
-  id TEXT PRIMARY KEY, app_id TEXT NOT NULL,
-  secret_hash TEXT NOT NULL,        -- sha256_hex(secret)
-  summary TEXT,                     -- 前 8 位摘要（列表展示用，不含可逆信息）
-  scopes TEXT NOT NULL,             -- json: ["trigger","query","config"]
-  environment TEXT DEFAULT 'default',  -- §0.1 Knock 同构：预留多环境
-  status TEXT NOT NULL,             -- active | revoked
-  created_at INTEGER NOT NULL, revoked_at INTEGER,
-  last_used_at INTEGER);
-CREATE INDEX idx_app_secrets_app ON app_secrets(app_id, status);
+-- §2 用户（复用 user_credentials，扩注册面）
+CREATE TABLE IF NOT EXISTS users (
+  user_id      TEXT PRIMARY KEY,          -- usr_ 前缀随机
+  username     TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,            -- bcrypt（core/auth 现行）
+  status       TEXT NOT NULL DEFAULT 'active',   -- active | pending | disabled（approval 模式入 pending）
+  created_at   BIGINT NOT NULL,
+  last_login_at BIGINT
+);
 
-apps(               -- §2 app 主表
-  app_id TEXT PRIMARY KEY,          -- her_xxxx
-  owner_user_id TEXT NOT NULL,
-  display_name TEXT NOT NULL,
-  environment TEXT DEFAULT 'default',  -- 预留，首版恒 'default'
-  signature_enabled INTEGER DEFAULT 0, -- §2.2 可选 HMAC 签名开关
-  status TEXT NOT NULL,             -- enabled | disabled
-  created_at INTEGER NOT NULL);
+-- §2 app 主表
+CREATE TABLE IF NOT EXISTS apps (
+  app_id        TEXT PRIMARY KEY,          -- her_xxxx
+  owner_user_id TEXT NOT NULL REFERENCES users(user_id),
+  display_name  TEXT NOT NULL,
+  environment   TEXT NOT NULL DEFAULT 'default',  -- §0.1 Knock 同构：预留多环境
+  signature_enabled BOOLEAN NOT NULL DEFAULT FALSE,  -- §2.2 可选 HMAC 签名开关
+  brief_enabled BOOLEAN NOT NULL DEFAULT TRUE,       -- §5 per-app 简报开关
+  status        TEXT NOT NULL DEFAULT 'enabled',     -- enabled | disabled
+  created_at    BIGINT NOT NULL
+);
 
-app_events(          -- 事件面：app 上报的原始事件
-  id TEXT PRIMARY KEY, app_id TEXT NOT NULL,
-  kind TEXT, target TEXT, urgency TEXT, title TEXT,
-  created_at INTEGER NOT NULL);
-CREATE INDEX idx_app_events_app_time ON app_events(app_id, created_at);
+-- §2.1 凭证（哈希落库，双 key 轮换）
+CREATE TABLE IF NOT EXISTS app_secrets (
+  id           TEXT PRIMARY KEY,
+  app_id       TEXT NOT NULL REFERENCES apps(app_id) ON DELETE CASCADE,
+  secret_hash  TEXT NOT NULL UNIQUE,      -- sha256_hex(secret)
+  summary      TEXT NOT NULL,             -- 前 8 位摘要（列表展示，不含可逆信息）
+  scopes       JSONB NOT NULL,            -- ["trigger","query","config"]
+  environment  TEXT NOT NULL DEFAULT 'default',
+  status       TEXT NOT NULL DEFAULT 'active',   -- active | revoked
+  created_at   BIGINT NOT NULL,
+  revoked_at   BIGINT,
+  last_used_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_app_secrets_app ON app_secrets(app_id, status);
 
-app_deliveries(      -- 投递面：终态快照（对齐 deliverystore.Delivery 字段）
-  id TEXT PRIMARY KEY, app_id TEXT NOT NULL,
-  provider TEXT, status TEXT, level TEXT,
-  retry_count INTEGER, last_error TEXT,
+-- §3 事件面
+CREATE TABLE IF NOT EXISTS app_events (
+  id         TEXT PRIMARY KEY,
+  app_id     TEXT NOT NULL,
+  kind       TEXT, target TEXT, urgency TEXT, title TEXT,
+  created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_app_events_app_time ON app_events(app_id, created_at);
+
+-- §3 投递面（终态快照，对齐 deliverystore.Delivery）
+CREATE TABLE IF NOT EXISTS app_deliveries (
+  id          TEXT PRIMARY KEY,
+  app_id      TEXT NOT NULL,
+  provider    TEXT, status TEXT, level TEXT,
+  retry_count INT,
+  last_error  TEXT,
   audience_id TEXT, category TEXT, source TEXT,
-  event_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-CREATE INDEX idx_app_deliveries_app_time ON app_deliveries(app_id, updated_at);
+  event_id    TEXT,
+  created_at  BIGINT NOT NULL,
+  updated_at  BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_app_deliveries_app_time ON app_deliveries(app_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_app_deliveries_status ON app_deliveries(app_id, status, updated_at);
 
-cleanup_state(       -- 清理水位，防重复扫全表
-  table_name TEXT PRIMARY KEY, last_run_at INTEGER);
+-- §3 清理水位
+CREATE TABLE IF NOT EXISTS cleanup_state (
+  table_name  TEXT PRIMARY KEY,
+  last_run_at BIGINT NOT NULL
+);
 ```
+
+统计聚合（§4.2）在 PG 直接 `GROUP BY` + `date_trunc` 按天桶；sqlite 兜底用整数除法桶（`created_at/86400`）。
 
 ### 3.3 查询面
 
@@ -244,6 +304,12 @@ GET /api/v1/console/apps/{id}/deliveries?offset&limit&status&provider&since&unti
 ## 6. 配置项汇总（config.yaml 新增）
 
 ```yaml
+# 存储（用户令 2026-12-04：PostgreSQL 优先，sqlite 兜底）
+store:
+  dialect: postgres            # postgres | sqlite
+  dsn: postgres://herald:***@localhost:5432/herald?sslmode=disable
+  max_open_conns: 10
+
 # App 平台（用户自助注册 + 凭证 + 历史 + 统计简报）
 app_platform:
   registration: open          # open | approval（默认 open）
@@ -273,7 +339,7 @@ brief:
 
 | 里程碑 | 内容 | 依赖 |
 |---|---|---|
-| M1 凭证底座 | store 三表迁移（users 扩展/apps/app_secrets）+ Registry runtime 写入面 + appid/secret 生成与双 key 轮换 API | 无 |
+| M1 凭证底座 | **PG 接缝**（store.Open 加 dialect 参数 + pgx/v5 依赖 + 双方言迁移文件）+ 五表迁移（users/apps/app_secrets/app_events/app_deliveries/cleanup_state）+ Registry runtime 写入面 + appid/secret 生成与双 key 轮换 API | 无 |
 | M2 用户注册 | 注册/登录（复用 JWT）+ registration 开关 + 限流 + console 鉴权中间件 | M1 |
 | M3 历史落库 | 终态异步落库 + 7 天清理 job + app/console 查询面切 DB∪热窗 | M1 |
 | M4 统计面 | console stats API（SQL 聚合）+ Dashboard「我的应用」列表/详情/趋势图 | M3 |
@@ -290,3 +356,5 @@ brief:
 - 请求内容加密（AES-GCM）：TLS 已覆盖传输面。
 - 计费/配额：无商业化需求。
 - 公开 pk/sk 双 key 拆分（Novu inbox 模式）：等订阅者客户端面（inbox）立项时一并设计。
+- MySQL/MongoDB 等其他库：只保 PG + sqlite 两档（用户令「至少支持 PG」），不加第三方言。
+- 在线 sqlite→PG 迁移工具：存量用户用 pgloader 一次性自迁，不开发迁移器。
