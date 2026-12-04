@@ -85,6 +85,12 @@ type Config struct {
 	// management endpoints (GET/POST/DELETE /api/v1/keys). nil keeps
 	// those endpoints 503 (not configured = closed).
 	Keys *store.DB
+	// Console wires the same credential store behind the console app
+	// CRUD face (/api/v1/console/apps, APP-M1-06). nil keeps those
+	// endpoints 503. The store is also the merge source the registry
+	// loader consumes at startup (serve.go), so a console-created app
+	// authenticates from the next process start on.
+	Console *store.DB
 	// Rosters supplies the silence schedule placeholder: nil keeps roster
 	// endpoints off and every roster-named silence gate open (fail open).
 	Rosters    *roster.Manager
@@ -196,6 +202,9 @@ func NewServer(config *Config) *Server {
 	if config.Keys != nil {
 		handler.SetKeyStore(config.Keys)
 	}
+	if config.Console != nil {
+		handler.SetConsoleStore(config.Console)
+	}
 	// Plain channel names that are not provider instances resolve through
 	// the router's channels block (an explicit provider always wins).
 	notificationSvc.SetChannelResolver(config.Router)
@@ -274,6 +283,14 @@ func NewServer(config *Config) *Server {
 	mux.HandleFunc("/api/v1/auth/password", s.withAuth(s.auth.HandlePasswordChange))
 	mux.HandleFunc("/api/v1/keys", s.withAuth(s.handler.HandleKeys))
 	mux.HandleFunc("/api/v1/keys/{id}", s.withAuth(s.handler.HandleKeyByID))
+	// Console app face (APP-M1-06): operator CRUD over platform apps.
+	mux.HandleFunc("GET /api/v1/console/apps", s.withAuth(s.handler.HandleConsoleApps))
+	mux.HandleFunc("POST /api/v1/console/apps", s.withAuth(s.handler.HandleConsoleApps))
+	mux.HandleFunc("GET /api/v1/console/apps/{id}", s.withAuth(s.handler.HandleConsoleAppByID))
+	mux.HandleFunc("POST /api/v1/console/apps/{id}/secrets", s.withAuth(s.handler.HandleConsoleAppSecrets))
+	mux.HandleFunc("DELETE /api/v1/console/apps/{id}/secrets/{sid}", s.withAuth(s.handler.HandleConsoleAppSecretByID))
+	mux.HandleFunc("POST /api/v1/console/apps/{id}/disable", s.withAuth(s.handler.HandleConsoleAppStatus))
+	mux.HandleFunc("POST /api/v1/console/apps/{id}/enable", s.withAuth(s.handler.HandleConsoleAppStatus))
 
 	// Protected endpoints
 	mux.HandleFunc("/api/v1/notify", s.withAuth(s.handleNotify))

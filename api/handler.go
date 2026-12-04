@@ -36,6 +36,7 @@ type Handler struct {
 	audiencesManager *audience.Manager
 	rostersManager   *roster.Manager
 	keysDB           *store.DB
+	consoleDB        *store.DB
 	ackStore         ack.Store
 	escalation       *escalation.Manager
 	incidents        *incident.Store

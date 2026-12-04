@@ -104,7 +104,7 @@ func openSQLite(path string) (*DB, error) {
 			return nil, fmt.Errorf("store: pragma: %w", err)
 		}
 	}
-	db := &DB{sql: handle}
+	db := &DB{sql: handle, dialect: DialectSQLite}
 	if err := migrateFunc(DialectSQLite, handle); err != nil {
 		_ = handle.Close()
 		return nil, err
@@ -122,7 +122,7 @@ func openPostgres(dsn string) (*DB, error) {
 	// face), so a small pool avoids exhausting Postgres max_connections
 	// when several heraldd processes share one cluster.
 	handle.SetMaxOpenConns(10)
-	db := &DB{sql: handle}
+	db := &DB{sql: handle, dialect: DialectPostgres}
 	if err := migrateFunc(DialectPostgres, handle); err != nil {
 		_ = handle.Close()
 		return nil, err

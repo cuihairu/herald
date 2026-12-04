@@ -29,6 +29,7 @@ import (
 	"github.com/cuihairu/herald/core/websocket"
 	"github.com/cuihairu/herald/core/worker"
 	"github.com/cuihairu/herald/internal/logger"
+	"github.com/cuihairu/herald/internal/appplatform"
 	"github.com/cuihairu/herald/internal/store"
 	builtinregistry "github.com/cuihairu/herald/providers/builtin/registry"
 	"github.com/cuihairu/herald/providers/builtin/telegram"
@@ -445,6 +446,21 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		return deps.fail()
 	}
 
+	// APP-M1-06: fold the store's platform apps into the registry behind
+	// the config seeds (design §2.3: config wins, colliding store rows
+	// are refused and logged). Console-created apps authenticate from
+	// this point on without a restart of the registry face.
+	if credStore != nil {
+		merged, err := appplatform.Load(appRegistry, credStore)
+		if err != nil {
+			logger.Error("failed to merge store apps into the registry", "error", err)
+			return deps.fail()
+		}
+		if merged.Loaded > 0 || len(merged.Skipped) > 0 {
+			logger.Info("store apps merged into registry", "loaded", merged.Loaded, "skipped", len(merged.Skipped))
+		}
+	}
+
 	// §13.5 webhook 回调: delivery settles and unsubscribe backflow flow
 	// to the app's registered URL through the same queue→worker pipeline;
 	// apps without callback config simply never see tasks.
@@ -546,6 +562,7 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		Dedup:               d,
 		Auth:                a,
 		Keys:                credStore,
+		Console:             credStore,
 		TemplateManager:     templateMgr,
 		WorkerRegistry:      registry,
 		Metrics:             metricsSampler,

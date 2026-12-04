@@ -1,0 +1,210 @@
+// Console app CRUD (APP-M1-06): /api/v1/console/apps for operators.
+// Every endpoint rides the dashboard auth gate (the owner-facing
+// authorization until the M2-03 JWT owner-isolation middleware lands);
+// creation reuses an existing dashboard admin username as the owner —
+// no parallel identity registry, and an unknown username is a 422.
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/cuihairu/herald/internal/store"
+)
+
+// SetConsoleStore wires the store behind the console app face. Nil (the
+// zero state) keeps the face closed with 503s.
+func (h *Handler) SetConsoleStore(db *store.DB) {
+	h.consoleDB = db
+}
+
+// HandleConsoleApps handles the collection face (GET/POST /api/v1/console/apps).
+func (h *Handler) HandleConsoleApps(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		h.consoleListApps(w, r)
+	case http.MethodPost:
+		h.consoleCreateApp(w, r)
+	default:
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (h *Handler) consoleListApps(w http.ResponseWriter, r *http.Request) {
+	apps, err := h.consoleDB.ConsoleApps()
+	if err != nil {
+		h.respondError(w, http.StatusInternalServerError, "failed to list apps")
+		return
+	}
+	h.respondJSON(w, &Response{
+		Code:    0,
+		Message: "ok",
+		Data:    map[string]interface{}{"apps": apps, "count": len(apps)},
+	})
+}
+
+func (h *Handler) consoleCreateApp(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DisplayName   string `json:"display_name"`
+		OwnerUsername string `json:"owner_username"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.respondError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		h.respondError(w, http.StatusBadRequest, "display_name is required")
+		return
+	}
+	if strings.TrimSpace(req.OwnerUsername) == "" {
+		h.respondError(w, http.StatusBadRequest, "owner_username is required")
+		return
+	}
+
+	// admin_username 复用校验: the owner must already be a dashboard
+	// credential; apps cannot mint owners that cannot log in.
+	userID, err := h.consoleDB.EnsureAdminUser(req.OwnerUsername)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusUnprocessableEntity,
+				"owner_username is not an existing dashboard admin: "+req.OwnerUsername)
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to resolve owner")
+		return
+	}
+	created, err := h.consoleDB.CreateAppWithSecret(userID, req.DisplayName)
+	if err != nil {
+		h.respondError(w, http.StatusInternalServerError, "failed to create app")
+		return
+	}
+	h.respondJSON(w, &Response{
+		Code:    0,
+		Message: "ok",
+		// The plaintext secret leaves exactly once, here.
+		Data: created,
+	})
+}
+
+// HandleConsoleAppByID handles the detail face (GET /api/v1/console/apps/{id}).
+func (h *Handler) HandleConsoleAppByID(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	appID := r.PathValue("id")
+	app, err := h.consoleDB.AppByAppID(appID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "app not found: "+appID)
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to load app")
+		return
+	}
+	secrets, err := h.consoleDB.ListAppSecrets(appID)
+	if err != nil {
+		h.respondError(w, http.StatusInternalServerError, "failed to list app secrets")
+		return
+	}
+	h.respondJSON(w, &Response{
+		Code:    0,
+		Message: "ok",
+		Data:    map[string]interface{}{"app": app, "secrets": secrets},
+	})
+}
+
+// HandleConsoleAppSecrets mints a replacement credential
+// (POST /api/v1/console/apps/{id}/secrets): the rotation step that keeps
+// the predecessor valid until it is revoked explicitly.
+func (h *Handler) HandleConsoleAppSecrets(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	if r.Method != http.MethodPost {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	created, err := h.consoleDB.RotateAppSecret(r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrSecretLimit) {
+			h.respondError(w, http.StatusConflict, "app already holds 2 active secrets: revoke one first")
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "app not found: "+r.PathValue("id"))
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to rotate app secret")
+		return
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok", Data: created})
+}
+
+// HandleConsoleAppSecretByID revokes one credential
+// (DELETE /api/v1/console/apps/{id}/secrets/{sid}); the live read in the
+// store makes the revocation effective on the next request.
+func (h *Handler) HandleConsoleAppSecretByID(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	if r.Method != http.MethodDelete {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := h.consoleDB.RevokeAppSecret(r.PathValue("id"), r.PathValue("sid")); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "secret not found: "+r.PathValue("sid"))
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to revoke app secret")
+		return
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok"})
+}
+
+// HandleConsoleAppStatus flips the namespace switch
+// (POST /api/v1/console/apps/{id}/disable|enable). A disabled app stops
+// authenticating on the next request; its rows stay for audit.
+func (h *Handler) HandleConsoleAppStatus(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	if r.Method != http.MethodPost {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var err error
+	if strings.HasSuffix(r.URL.Path, "/disable") {
+		err = h.consoleDB.DisableApp(r.PathValue("id"))
+	} else {
+		err = h.consoleDB.EnableApp(r.PathValue("id"))
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "app not found: "+r.PathValue("id"))
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to set app status")
+		return
+	}
+	app, err := h.consoleDB.AppByAppID(r.PathValue("id"))
+	if err != nil {
+		h.respondError(w, http.StatusInternalServerError, "failed to load app")
+		return
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok", Data: app})
+}

@@ -27,7 +27,7 @@ type RuntimeAppRow struct {
 // carry their flag; apps whose secrets are all revoked load with an empty
 // list (they authenticate nothing until a new key is minted).
 func (db *DB) RuntimeApps() ([]*RuntimeAppRow, error) {
-	appRows, err := db.sql.Query(`SELECT app_id, status FROM apps`)
+	appRows, err := db.query(`SELECT app_id, status FROM apps`)
 	if err != nil {
 		return nil, fmt.Errorf("store: runtime apps: %w", err)
 	}
@@ -51,7 +51,7 @@ func (db *DB) RuntimeApps() ([]*RuntimeAppRow, error) {
 	}
 	_ = appRows.Close()
 
-	secretRows, err := db.sql.Query(
+	secretRows, err := db.query(
 		`SELECT app_id, secret_hash, scopes FROM app_secrets WHERE status = 'active'`,
 	)
 	if err != nil {

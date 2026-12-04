@@ -67,7 +67,7 @@ func (db *DB) CreateAppSecret(appID string) (*CreatedAppSecret, error) {
 	// The existence check lives here rather than trusting the FK: the
 	// sqlite fallback does not enforce foreign keys.
 	var one int
-	if err := tx.QueryRow(`SELECT 1 FROM apps WHERE app_id = ?`, appID).Scan(&one); err != nil {
+	if err := db.queryRowTx(tx, `SELECT 1 FROM apps WHERE app_id = ?`, appID).Scan(&one); err != nil {
 		_ = tx.Rollback()
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -75,7 +75,7 @@ func (db *DB) CreateAppSecret(appID string) (*CreatedAppSecret, error) {
 		return nil, fmt.Errorf("store: mint app secret: %w", err)
 	}
 	var active int
-	if err := tx.QueryRow(
+	if err := db.queryRowTx(tx,
 		`SELECT COUNT(*) FROM app_secrets WHERE app_id = ? AND status = 'active'`, appID,
 	).Scan(&active); err != nil {
 		_ = tx.Rollback()
@@ -85,7 +85,7 @@ func (db *DB) CreateAppSecret(appID string) (*CreatedAppSecret, error) {
 		_ = tx.Rollback()
 		return nil, ErrSecretLimit
 	}
-	if _, err := tx.Exec(
+	if _, err := db.execTx(tx,
 		`INSERT INTO app_secrets (id, app_id, secret_hash, summary, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		id, appID, hash, summary, defaultScopesJSON, now,
 	); err != nil {
@@ -123,7 +123,7 @@ func (db *DB) RotateAppSecret(appID string) (*CreatedAppSecret, error) {
 func (db *DB) VerifyAppSecret(appID, plain string) (bool, error) {
 	hash := sha256Hex(plain)
 	var one int
-	err := db.sql.QueryRow(
+	err := db.queryRow(
 		`SELECT 1 FROM app_secrets s JOIN apps a ON a.app_id = s.app_id
 		 WHERE s.app_id = ? AND s.secret_hash = ? AND s.status = 'active' AND a.status = 'enabled'`,
 		appID, hash,
@@ -134,7 +134,7 @@ func (db *DB) VerifyAppSecret(appID, plain string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("store: verify app secret: %w", err)
 	}
-	if _, err := db.sql.Exec(
+	if _, err := db.exec(
 		`UPDATE app_secrets SET last_used_at = ? WHERE app_id = ? AND secret_hash = ?`,
 		time.Now().Unix(), appID, hash,
 	); err != nil {
@@ -146,7 +146,7 @@ func (db *DB) VerifyAppSecret(appID, plain string) (bool, error) {
 // RevokeAppSecret retires one credential immediately. Revoking an unknown
 // id, or one already revoked, is ErrNotFound rather than a silent success.
 func (db *DB) RevokeAppSecret(appID, secretID string) error {
-	res, err := db.sql.Exec(
+	res, err := db.exec(
 		`UPDATE app_secrets SET status = 'revoked', revoked_at = ?
 		 WHERE app_id = ? AND id = ? AND status = 'active'`,
 		time.Now().Unix(), appID, secretID,
@@ -162,7 +162,7 @@ func (db *DB) RevokeAppSecret(appID, secretID string) error {
 
 // ListAppSecrets returns the masked credentials of an app, oldest first.
 func (db *DB) ListAppSecrets(appID string) ([]*AppSecret, error) {
-	rows, err := db.sql.Query(
+	rows, err := db.query(
 		`SELECT id, app_id, summary, scopes, status, created_at, revoked_at, last_used_at
 		 FROM app_secrets WHERE app_id = ? ORDER BY created_at, id`, appID,
 	)

@@ -116,7 +116,7 @@ func (db *DB) CreateAppWithSecret(ownerUserID, displayName string) (*CreatedApp,
 		if err != nil {
 			return nil, fmt.Errorf("store: create app: begin: %w", err)
 		}
-		if _, err := tx.Exec(
+		if _, err := db.execTx(tx,
 			`INSERT INTO apps (app_id, owner_user_id, display_name, created_at) VALUES (?, ?, ?, ?)`,
 			appID, ownerUserID, displayName, createdAt,
 		); err != nil {
@@ -126,7 +126,7 @@ func (db *DB) CreateAppWithSecret(ownerUserID, displayName string) (*CreatedApp,
 			}
 			return nil, fmt.Errorf("store: create app: %w", err)
 		}
-		if _, err := tx.Exec(
+		if _, err := db.execTx(tx,
 			`INSERT INTO app_secrets (id, app_id, secret_hash, summary, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 			secretID, appID, secretHash, summary, defaultScopesJSON, createdAt,
 		); err != nil {
@@ -165,7 +165,7 @@ func (db *DB) AppByAppID(appID string) (*App, error) {
 		app     App
 		created int64
 	)
-	err := db.sql.QueryRow(
+	err := db.queryRow(
 		`SELECT app_id, owner_user_id, display_name, environment, status, created_at
 		 FROM apps WHERE app_id = ?`, appID,
 	).Scan(&app.AppID, &app.OwnerUserID, &app.DisplayName, &app.Environment, &app.Status, &created)
@@ -191,7 +191,7 @@ func (db *DB) EnableApp(appID string) error {
 }
 
 func (db *DB) setAppStatus(appID, status string) error {
-	res, err := db.sql.Exec(`UPDATE apps SET status = ? WHERE app_id = ?`, status, appID)
+	res, err := db.exec(`UPDATE apps SET status = ? WHERE app_id = ?`, status, appID)
 	if err != nil {
 		return fmt.Errorf("store: set app status: %w", err)
 	}

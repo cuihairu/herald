@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,9 +35,12 @@ type CreatedKey struct {
 	Plain string `json:"key"`
 }
 
-// DB wraps the sqlite handle.
+// DB wraps the store handle on either dialect (APP-M1-01/02). The
+// dialect drives query adaptation: postgres needs numbered placeholders,
+// sqlite keeps the positional ?.
 type DB struct {
-	sql *sql.DB
+	sql     *sql.DB
+	dialect Dialect
 
 	// mu guards the active-hash cache. Authentication sits on the hot
 	// path: a per-request full-table SELECT over a single-connection pool
@@ -63,9 +68,54 @@ var randRead = rand.Read
 // Migrations moved to migrations.go as part of APP-M1-02 (per-dialect
 // embedded scripts); the executor/migrateFunc seams moved with them.
 
-// Close releases the sqlite handle.
+// Close releases the store handle.
 func (db *DB) Close() error {
 	return db.sql.Close()
+}
+
+// q adapts a sqlite-style query to the active dialect: on postgres every
+// positional ? becomes $n in order of appearance. No query literal in
+// this package contains a question mark, so a linear scan is exact.
+func (db *DB) q(query string) string {
+	if db.dialect != DialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, c := range query {
+		if c == '?' {
+			n++
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
+
+// exec/query/queryRow are the call-site faces; every store read or write
+// goes through them so the dialect rewrite is applied in exactly one
+// place. Transaction statements pass through execTx/queryRowTx, which
+// rewrite with the owning DB's dialect.
+func (db *DB) exec(query string, args ...any) (sql.Result, error) {
+	return db.sql.Exec(db.q(query), args...)
+}
+
+func (db *DB) query(query string, args ...any) (*sql.Rows, error) {
+	return db.sql.Query(db.q(query), args...)
+}
+
+func (db *DB) queryRow(query string, args ...any) *sql.Row {
+	return db.sql.QueryRow(db.q(query), args...)
+}
+
+func (db *DB) execTx(tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+	return tx.Exec(db.q(query), args...)
+}
+
+func (db *DB) queryRowTx(tx *sql.Tx, query string, args ...any) *sql.Row {
+	return tx.QueryRow(db.q(query), args...)
 }
 
 func sha256Hex(s string) string {
@@ -102,7 +152,7 @@ func (db *DB) CreateAPIKey(name string) (*CreatedKey, error) {
 	createdAt := time.Now().Unix()
 
 	hash := sha256Hex(plain)
-	if _, err := db.sql.Exec(
+	if _, err := db.exec(
 		`INSERT INTO api_keys (id, name, prefix, hash, created_at, revoked) VALUES (?, ?, ?, ?, ?, 0)`,
 		id, name, prefix, hash, createdAt,
 	); err != nil {
@@ -130,7 +180,7 @@ type rowScanner interface {
 
 // ListAPIKeys returns the masked records, newest first.
 func (db *DB) ListAPIKeys() ([]*APIKey, error) {
-	rows, err := db.sql.Query(`SELECT id, name, prefix, created_at, revoked FROM api_keys ORDER BY created_at DESC, id`)
+	rows, err := db.query(`SELECT id, name, prefix, created_at, revoked FROM api_keys ORDER BY created_at DESC, id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list api keys: %w", err)
 	}
@@ -161,7 +211,7 @@ func scanAPIKeys(rows rowScanner) ([]*APIKey, error) {
 
 // RevokeAPIKey marks the key inactive. Unknown ids are an error.
 func (db *DB) RevokeAPIKey(id string) error {
-	res, err := db.sql.Exec(`UPDATE api_keys SET revoked = 1 WHERE id = ? AND revoked = 0`, id)
+	res, err := db.exec(`UPDATE api_keys SET revoked = 1 WHERE id = ? AND revoked = 0`, id)
 	if err != nil {
 		return fmt.Errorf("store: revoke api key: %w", err)
 	}
@@ -179,7 +229,7 @@ func (db *DB) ActiveKeyHashes() (map[string]bool, error) {
 	if db.hashesValid {
 		return copyActiveHashes(db.activeHashes), nil
 	}
-	rows, err := db.sql.Query(`SELECT hash FROM api_keys WHERE revoked = 0`)
+	rows, err := db.query(`SELECT hash FROM api_keys WHERE revoked = 0`)
 	if err != nil {
 		return nil, fmt.Errorf("store: active hashes: %w", err)
 	}
@@ -225,7 +275,7 @@ func scanActiveHashes(rows rowScanner) (map[string]bool, error) {
 
 // SetPasswordHash stores (or replaces) the bcrypt hash for a user.
 func (db *DB) SetPasswordHash(username, hash string) error {
-	if _, err := db.sql.Exec(
+	if _, err := db.exec(
 		`INSERT INTO user_credentials (username, hash) VALUES (?, ?)
 		 ON CONFLICT(username) DO UPDATE SET hash = excluded.hash`,
 		username, hash,
@@ -238,7 +288,7 @@ func (db *DB) SetPasswordHash(username, hash string) error {
 // PasswordHash returns the persisted hash for the user.
 func (db *DB) PasswordHash(username string) (string, bool, error) {
 	var hash string
-	err := db.sql.QueryRow(`SELECT hash FROM user_credentials WHERE username = ?`, username).Scan(&hash)
+	err := db.queryRow(`SELECT hash FROM user_credentials WHERE username = ?`, username).Scan(&hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
