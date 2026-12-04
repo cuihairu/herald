@@ -94,3 +94,17 @@ func (db *DB) SetUserStatus(username, status string) error {
 	}
 	return nil
 }
+
+// UserIDByUsername resolves a username to its users-row id — the owner
+// anchor for the console's owner-scoped authorization (APP-M2-03). ok is
+// false when the username has no row.
+func (db *DB) UserIDByUsername(username string) (userID string, ok bool, err error) {
+	err = db.queryRow(`SELECT user_id FROM users WHERE username = ?`, username).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: user id by name: %w", err)
+	}
+	return userID, true, nil
+}

@@ -142,3 +142,72 @@ func TestPendingUsersAndSetUserStatus(t *testing.T) {
 		t.Fatalf("unknown user: expected ErrNotFound, got %v", err)
 	}
 }
+
+func TestUserIDByUsername(t *testing.T) {
+	db := tempStore(t)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.exec(
+		`INSERT INTO users (user_id, username, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?)`,
+		"usr_u1", "u1@example.test", "$2$hash", UserStatusActive, int64(1700000000),
+	); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	uid, ok, err := db.UserIDByUsername("u1@example.test")
+	if err != nil || !ok || uid != "usr_u1" {
+		t.Fatalf("resolve: uid=%q ok=%v err=%v", uid, ok, err)
+	}
+	_, ok, _ = db.UserIDByUsername("nobody@example.test")
+	if ok {
+		t.Fatal("unknown username resolved as found")
+	}
+}
+
+func TestConsoleAppsForOwner(t *testing.T) {
+	db := tempStore(t)
+	defer func() { _ = db.Close() }()
+
+	// Two owners; the FK-lax sqlite fallback tolerates the missing rows,
+	// but create them anyway so the join shows owner usernames.
+	for _, u := range []struct {
+		id, name string
+	}{
+		{"usr_o1", "o1@example.test"},
+		{"usr_o2", "o2@example.test"},
+	} {
+		if _, err := db.exec(
+			`INSERT INTO users (user_id, username, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?)`,
+			u.id, u.name, "$2$hash", UserStatusActive, int64(1700000000),
+		); err != nil {
+			t.Fatalf("seed owner %s: %v", u.name, err)
+		}
+	}
+	app1, err := db.CreateAppWithSecret("usr_o1", "One")
+	if err != nil {
+		t.Fatalf("create o1 app: %v", err)
+	}
+	app2, err := db.CreateAppWithSecret("usr_o2", "Two")
+	if err != nil {
+		t.Fatalf("create o2 app: %v", err)
+	}
+
+	o1, err := db.ConsoleAppsForOwner("usr_o1")
+	if err != nil {
+		t.Fatalf("owner list: %v", err)
+	}
+	if len(o1) != 1 || o1[0].AppID != app1.Info.AppID {
+		t.Fatalf("owner list for o1: %+v", o1)
+	}
+	if o1[0].OwnerUsername != "o1@example.test" {
+		t.Fatalf("owner username join: %q", o1[0].OwnerUsername)
+	}
+
+	all, err := db.ConsoleApps()
+	if err != nil {
+		t.Fatalf("full list: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("full list: %d apps, want 2", len(all))
+	}
+	_ = app2
+}

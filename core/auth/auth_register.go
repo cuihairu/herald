@@ -151,7 +151,7 @@ func (a *Auth) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	// Bring the account live in this process so login works without a
 	// restart, then persist the login credential alongside the users row
 	// (login reads user_credentials on startup).
-	if err := a.userManager.CreateUserWithHash(username, hash, "user"); err != nil {
+	if err := a.userManager.CreateUserWithHash(username, hash, RoleUser); err != nil {
 		// Only a concurrent registration of the same name gets here (the
 		// store insert already won UNIQUE); the store row is the authority.
 		a.respondError(w, http.StatusConflict, "username already taken")

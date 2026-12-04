@@ -75,13 +75,25 @@ func (db *DB) EnsureAdminUser(username string) (string, error) {
 // events). Owner comes through the users join; an owner without a users
 // row (possible only on the FK-lax sqlite fallback) shows empty.
 func (db *DB) ConsoleApps() ([]*ConsoleApp, error) {
+	return db.consoleApps("", nil)
+}
+
+// ConsoleAppsForOwner is the regular-user list view (APP-M2-03): the same
+// summary rows narrowed to one owner, so a non-admin caller never sees
+// somebody else's app.
+func (db *DB) ConsoleAppsForOwner(ownerUserID string) ([]*ConsoleApp, error) {
+	return db.consoleApps(" WHERE a.owner_user_id = ?", []any{ownerUserID})
+}
+
+func (db *DB) consoleApps(where string, args []any) ([]*ConsoleApp, error) {
 	rows, err := db.query(
 		`SELECT a.app_id, u.username, a.display_name, a.environment, a.status, a.created_at,
 			(SELECT COUNT(*) FROM app_secrets s WHERE s.app_id = a.app_id AND s.status = 'active'),
 			(SELECT COUNT(*) FROM app_deliveries d WHERE d.app_id = a.app_id),
 			(SELECT COUNT(*) FROM app_events e WHERE e.app_id = a.app_id)
-		 FROM apps a LEFT JOIN users u ON u.user_id = a.owner_user_id
+		 FROM apps a LEFT JOIN users u ON u.user_id = a.owner_user_id`+where+`
 		 ORDER BY a.created_at DESC, a.app_id`,
+		args...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("store: console apps: %w", err)

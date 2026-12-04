@@ -11,8 +11,49 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/cuihairu/herald/core/auth"
 	"github.com/cuihairu/herald/internal/store"
 )
+
+// consoleCaller resolves the caller of an owner-scoped face. admin=true
+// covers admin JWTs, API keys, and the auth-disabled operator mode (the
+// middleware injects no identity then). A regular caller is anchored to
+// its users-row id; a missing row denies — nothing can own anything.
+func (h *Handler) consoleCaller(r *http.Request) (admin bool, userID string, ok bool) {
+	if h.consoleDB == nil {
+		return false, "", false
+	}
+	id := auth.IdentityFrom(r)
+	if id.IsAdmin() {
+		return true, "", true
+	}
+	uid, found, err := h.consoleDB.UserIDByUsername(id.Username)
+	if err != nil || !found {
+		return false, "", false
+	}
+	return false, uid, true
+}
+
+// consoleAppForCaller loads one app and enforces owner scoping: a regular
+// caller requesting somebody else's app gets the same 404 an unknown id
+// gets, so foreign app ids disclose nothing.
+func (h *Handler) consoleAppForCaller(w http.ResponseWriter, r *http.Request, appID string) (*store.App, bool) {
+	app, err := h.consoleDB.AppByAppID(appID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "app not found: "+appID)
+		} else {
+			h.respondError(w, http.StatusInternalServerError, "failed to load app")
+		}
+		return nil, false
+	}
+	admin, userID, ok := h.consoleCaller(r)
+	if !ok || (!admin && app.OwnerUserID != userID) {
+		h.respondError(w, http.StatusNotFound, "app not found: "+appID)
+		return nil, false
+	}
+	return app, true
+}
 
 // SetConsoleStore wires the store behind the console app face. Nil (the
 // zero state) keeps the face closed with 503s.
@@ -37,10 +78,24 @@ func (h *Handler) HandleConsoleApps(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) consoleListApps(w http.ResponseWriter, r *http.Request) {
-	apps, err := h.consoleDB.ConsoleApps()
-	if err != nil {
-		h.respondError(w, http.StatusInternalServerError, "failed to list apps")
-		return
+	// Owner scoping (APP-M2-03): regular users list only their own apps;
+	// admins and the auth-disabled mode see everything.
+	admin, userID, ok := h.consoleCaller(r)
+	var apps []*store.ConsoleApp
+	if !ok {
+		// A regular caller without a users row owns nothing.
+		apps = []*store.ConsoleApp{}
+	} else {
+		var err error
+		if admin {
+			apps, err = h.consoleDB.ConsoleApps()
+		} else {
+			apps, err = h.consoleDB.ConsoleAppsForOwner(userID)
+		}
+		if err != nil {
+			h.respondError(w, http.StatusInternalServerError, "failed to list apps")
+			return
+		}
 	}
 	h.respondJSON(w, &Response{
 		Code:    0,
@@ -61,6 +116,19 @@ func (h *Handler) consoleCreateApp(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.DisplayName) == "" {
 		h.respondError(w, http.StatusBadRequest, "display_name is required")
 		return
+	}
+
+	// Owner resolution (APP-M2-03): a regular user owns what it creates —
+	// the owner comes from the login identity and naming somebody else is
+	// refused. Admins (and API keys) keep the explicit owner_username
+	// face: operators provision apps for dashboard accounts.
+	id := auth.IdentityFrom(r)
+	if !id.IsAdmin() {
+		if req.OwnerUsername != "" && req.OwnerUsername != id.Username {
+			h.respondError(w, http.StatusForbidden, "owner_username must be the authenticated user")
+			return
+		}
+		req.OwnerUsername = id.Username
 	}
 	if strings.TrimSpace(req.OwnerUsername) == "" {
 		h.respondError(w, http.StatusBadRequest, "owner_username is required")
@@ -103,16 +171,11 @@ func (h *Handler) HandleConsoleAppByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	appID := r.PathValue("id")
-	app, err := h.consoleDB.AppByAppID(appID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			h.respondError(w, http.StatusNotFound, "app not found: "+appID)
-			return
-		}
-		h.respondError(w, http.StatusInternalServerError, "failed to load app")
+	app, ok := h.consoleAppForCaller(w, r, appID)
+	if !ok {
 		return
 	}
-	secrets, err := h.consoleDB.ListAppSecrets(appID)
+	secrets, err := h.consoleDB.ListAppSecrets(app.AppID)
 	if err != nil {
 		h.respondError(w, http.StatusInternalServerError, "failed to list app secrets")
 		return
@@ -134,6 +197,9 @@ func (h *Handler) HandleConsoleAppSecrets(w http.ResponseWriter, r *http.Request
 	}
 	if r.Method != http.MethodPost {
 		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := h.consoleAppForCaller(w, r, r.PathValue("id")); !ok {
 		return
 	}
 	created, err := h.consoleDB.RotateAppSecret(r.PathValue("id"))
@@ -164,6 +230,9 @@ func (h *Handler) HandleConsoleAppSecretByID(w http.ResponseWriter, r *http.Requ
 		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if _, ok := h.consoleAppForCaller(w, r, r.PathValue("id")); !ok {
+		return
+	}
 	if err := h.consoleDB.RevokeAppSecret(r.PathValue("id"), r.PathValue("sid")); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			h.respondError(w, http.StatusNotFound, "secret not found: "+r.PathValue("sid"))
@@ -185,6 +254,9 @@ func (h *Handler) HandleConsoleAppStatus(w http.ResponseWriter, r *http.Request)
 	}
 	if r.Method != http.MethodPost {
 		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := h.consoleAppForCaller(w, r, r.PathValue("id")); !ok {
 		return
 	}
 	var err error

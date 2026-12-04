@@ -440,15 +440,21 @@ func (a *Auth) Middleware(next http.HandlerFunc) http.Handler {
 			return
 		}
 
-		// Try API key authentication first
+		// Try API key authentication first. Dashboard/API keys are operator
+		// credentials: they act with the admin role and no username.
 		if a.authenticateAPIKey(r) {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(WithIdentity(r.Context(), &Identity{Role: RoleAdmin})))
 			return
 		}
 
-		// Try JWT authentication
-		if a.authenticateJWT(r) {
-			next.ServeHTTP(w, r)
+		// Try JWT authentication: the claims carry the caller's identity,
+		// which handlers downstream use for owner-scoped authorization.
+		if claims := a.authenticateJWT(r); claims != nil {
+			next.ServeHTTP(w, r.WithContext(WithIdentity(r.Context(), &Identity{
+				UserID:   claims.UserID,
+				Username: claims.Username,
+				Role:     claims.Role,
+			})))
 			return
 		}
 
@@ -510,15 +516,19 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
-// authenticateJWT authenticates using JWT token
-func (a *Auth) authenticateJWT(r *http.Request) bool {
+// authenticateJWT authenticates using JWT token; a nil return means the
+// credential did not validate.
+func (a *Auth) authenticateJWT(r *http.Request) *jwt.Claims {
 	token := a.getJWTToken(r)
 	if token == "" {
-		return false
+		return nil
 	}
 
-	_, err := a.jwtManager.Validate(token)
-	return err == nil
+	claims, err := a.jwtManager.Validate(token)
+	if err != nil {
+		return nil
+	}
+	return claims
 }
 
 // HandleLogin handles login requests

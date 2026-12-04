@@ -292,9 +292,10 @@ func NewServer(config *Config) *Server {
 	mux.HandleFunc("DELETE /api/v1/console/apps/{id}/secrets/{sid}", s.withAuth(s.handler.HandleConsoleAppSecretByID))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/disable", s.withAuth(s.handler.HandleConsoleAppStatus))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/enable", s.withAuth(s.handler.HandleConsoleAppStatus))
-	// Registration approval face (APP-M2-02): operator queue and approval.
-	mux.HandleFunc("GET /api/v1/console/users", s.withAuth(s.handler.HandleConsoleUsers))
-	mux.HandleFunc("POST /api/v1/console/users/{username}/approve", s.withAuth(s.handler.HandleConsoleUserApprove))
+	// Registration approval face (APP-M2-02/M2-03): operator queue and
+	// approval — global management, admin-only.
+	mux.HandleFunc("GET /api/v1/console/users", s.withAdmin(s.handler.HandleConsoleUsers))
+	mux.HandleFunc("POST /api/v1/console/users/{username}/approve", s.withAdmin(s.handler.HandleConsoleUserApprove))
 
 	// Protected endpoints
 	mux.HandleFunc("/api/v1/notify", s.withAuth(s.handleNotify))
@@ -609,6 +610,20 @@ func (s *Server) withAuth(fn http.HandlerFunc) http.HandlerFunc {
 		return fn
 	}
 	return s.auth.Middleware(fn).ServeHTTP
+}
+
+// withAdmin is withAuth plus an operator check (APP-M2-03): global
+// management faces (registration approval, cross-owner listings) refuse
+// regular users with 403. Admin JWTs, API keys and the auth-disabled mode
+// pass; a regular JWT user does not.
+func (s *Server) withAdmin(fn http.HandlerFunc) http.HandlerFunc {
+	return s.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		if id := auth.IdentityFrom(r); !id.IsAdmin() {
+			s.handler.respondError(w, http.StatusForbidden, "administrator privileges required")
+			return
+		}
+		fn(w, r)
+	})
 }
 
 // Template management handlers
