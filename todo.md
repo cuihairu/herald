@@ -29,6 +29,71 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 - [x] 受众层 10 去重与频控：Gate 去重、折叠与频控三档 — `3c6c395`/`ca6ee39`（1297 例）
 - [x] 受众层 11 集成者 API 与 Go SDK：app 命名空间、触发/查询 API 与 SDK — `4899d8f`…`f062c20`（1355 例）
 
+## App 平台(app-platform) — 进行中
+
+设计定稿：`docs/design/app-platform.md`（M1-M10 里程碑 + CI/验收政策）。用户令 2026-12-04：逐项完成逐项提交；优先做到**可测试程度**再进入下一项——每项落库即带可运行验证（单测/构建/接口探活），不攒批。
+
+### M1 凭证底座（PG 接缝 + 表 + Registry 运行期写入 + 凭证 API）
+
+- [ ] APP-M1-01 [P0] store.Open 加 dialect 接缝：`Open(dialect, dsn)` 二参化 + pgx/v5(stdlib 模式)依赖 + postgres/sqlite 双方言迁移文件拆分（现 migrations 内联于 store.go:96）；sqlite 现行为回归不变（老调用点临时兼容 wrapper）
+- [ ] APP-M1-02 [P0] 双库六表迁移：users/apps/app_secrets/app_events/app_deliveries/cleanup_state（DDL 按 design §3.2；sqlite 版 BOOLEAN↔INTEGER/JSONB↔TEXT 对齐）；docker compose 起 postgres 15 跑迁移 + sqlite 跑迁移双双 EXIT 0
+- [ ] APP-M1-03 [P1] appid/secret 生成器：`her_`+16位 crockford base32 / `her_sk_`+32B base64url；sha256 哈希落库 + 一次性明文返回；单测覆盖唯一性/前缀/长度
+- [ ] APP-M1-04 [P1] app_secrets 双 key 轮换 API（≤2 active）：create/rotate/revoke + 吊销即时生效（实时读）；单测：轮换后旧 key 仍认证、吊销后立即 401
+- [ ] APP-M1-05 [P1] apps.Registry 运行期写入面 AddApp/AddToken/RevokeToken/DisableApp（RWMutex 纪律）+ config seed ∪ DB 合并加载（config 优先，DB 拒绝重名）；测试：并发读写 race
+- [ ] APP-M1-06 [P1] /api/v1/console/apps CRUD（owner 鉴权）+ admin_username 复用校验；集成测试走 pg 实例
+
+### M2 用户注册（可测试=注册→登录→建 app 闭环）
+
+- [ ] APP-M2-01 [P0] users 表迁移 + `POST /api/v1/auth/register`（bcrypt + IP 限流复用 login limiter 模式 + registration 开关 open/approval）
+- [ ] APP-M2-02 [P1] approval 模式：status=pending + 管理员放行 API + pending 用户登录拒绝文案
+- [ ] APP-M2-03 [P1] console JWT 鉴权中间件（复用 core/auth）+ owner 级资源隔离测试（A 用户读不到 B 的 app）
+
+### M3 历史落库 7 天（可测试=事件→落库→查询→过期清理）
+
+- [ ] APP-M3-01 [P0] 终态异步落库写协程（channel 缓冲 + 批量 INSERT + 优雅退出 flush）；单测：杀进程前 flush 尽力而为
+- [ ] APP-M3-02 [P0] 每日清理 job（retention_days=7，分批 DELETE 5000/次 + cleanup_state 水位）；单测：过期行清、水位防重扫
+- [ ] APP-M3-03 [P1] app deliveries 查询面切 DB∪内存热窗（合并去重按 updated_at）；既有 `/apps/{app}/deliveries` 测试保持绿
+- [ ] APP-M3-04 [P1] console deliveries 查询（owner 隔离）+ 全局过滤器（status/provider/category/时间窗）
+
+### M4 统计面（可测试=有数据后 API 出正确聚合 + Dashboard 页可截图）
+
+- [ ] APP-M4-01 [P0] console stats API（GROUP BY status/provider/level + PG date_trunc / sqlite 整数桶）+ 环比对比（vs 前 7 天）；单测灌固定数据断言聚合值
+- [ ] APP-M4-02 [P1] Dashboard「我的应用」列表页（KPI 卡+表格，照 docs/design/app-platform-ui.html 稿）+ vitest
+- [ ] APP-M4-03 [P1] App 详情页概览 tab（堆叠趋势 ChartLine 扩展 + 失败 TOP + 时间窗切换）+ vitest
+- [ ] APP-M4-04 [P1] 凭证管理 UI（一次性展示警示/轮换/吊销输 appid 重确认）+ vitest
+
+### M5 简报（可测试=定时器触发产出简报文本 + 走真渠道投递）
+
+- [ ] APP-M5-01 [P0] core/brief：Loop（daily/weekly+HH:MM+tz，对齐 digest.FlipLoop 模式）+ 聚合（量/成功率/渠道分布/失败TOP 复用 errclass）+ 单测（固定窗口数据→快照文案）
+- [ ] APP-M5-02 [P1] 简报自投递（走 provider 链发到 owner 绑定渠道）+ per-app 开关 + dashboard「预览本期」
+- [ ] APP-M5-03 [P2] brief 配置面（schedule/channel/enabled）+ config 文档
+
+### M6 签名增强（可测试=签名请求过/无签名拒/重放拒/过期拒）
+
+- [ ] APP-M6-01 [P2] X-Herald-Signature 校验（t=,v1= Stripe 格式 + ±300s 窗 + hmac.Equal）+ per-app 开关（signature_enabled）+ nonce LRU（5min TTL）；单测四臂：合法/缺签名/过期/重放
+
+### M7 移动端服务面（可测试=设备注册→token 绑定→下发路由）
+
+- [ ] APP-M7-01 [P2] user_devices 表 + `POST /api/v1/mobile/register-device`（JWT + platform + push_token）
+- [ ] APP-M7-02 [P2] hmspush provider（AGC Push Kit REST：OAuth2 服务端凭证 + 消息上行；配置 project_id/client_id/client_secret/endpoint）
+- [ ] APP-M7-03 [P2] 下发路由：user 多设备全推（与 audience 渠道选择正交）；单测 mock 三端 token 下发
+
+### M8-M10 三端客户端（apps/ 目录；可测试=模拟器跑通登录收推送）
+
+- [ ] APP-M8-01 [P3] apps/android 工程脚手架（Kotlin+Compose+Gradle；CI: ubuntu assembleDebug + Android Emulator instrumented test）
+- [ ] APP-M8-02 [P3] Android 功能面：登录/通知列表/统计/FCM+JPush 接收跳转
+- [ ] APP-M9-01 [P3] apps/ios 工程脚手架（Swift+SwiftUI+Xcode；**无 CI 测试腿**，本机构建）
+- [ ] APP-M9-02 [P3] iOS 功能面（同 M8-02，APNs）
+- [ ] APP-M10-01 [P3] apps/harmony 工程脚手架（ArkTS+ArkUI；自托管 runner(fleet Windows 装 DevEco CLI)+鸿蒙模拟器）
+- [ ] APP-M10-02 [P3] 鸿蒙功能面（同 M8-02，Push Kit）
+
+### 可测试基线（每项的"可测试程度"定义）
+
+- 后端项：`go test ./...` 全绿 + 新增单测覆盖该行为 + PG 腿走 docker postgres 15 实例（compose 文件进仓）
+- 前端项：`pnpm vitest` 绿 + 页面按 docs/design/app-platform-ui.html 稿走查
+- 移动项：模拟器跑通即验收（iOS 例外：无 CI，用户真机自验）
+- 整体推进顺序：M1-01 → M1-02 →（此后 PG 基线可用，后续项并行解锁）→ M2 闭环 → M3 闭环 → M4（出可截图统计页）→ M5 → M6 → M7 → M8-M10
+
 ## 留批（显式设计决策，不实施；待拍板 D4F1）
 
 - [x] Logs 与 Delivery 状态分离 — `0effddf`…`6534269`（1432 例）
