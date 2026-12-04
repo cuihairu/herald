@@ -35,7 +35,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 
 ### M1 凭证底座（PG 接缝 + 表 + Registry 运行期写入 + 凭证 API）
 
-- [ ] APP-M1-01 [P0] store.Open 加 dialect 接缝：`Open(dialect, dsn)` 二参化 + pgx/v5(stdlib 模式)依赖 + postgres/sqlite 双方言迁移文件拆分（现 migrations 内联于 store.go:96）；sqlite 现行为回归不变（老调用点临时兼容 wrapper）
+- [x] APP-M1-01 [P0] store.Open 加 dialect 接缝：OpenDialect(dialect, dsn) + pgx/v5(stdlib) 依赖 + ParseDialect 校验（`0f4645d`；internal/store 全绿 + core/auth 绿；internal/store/dialect.go:53 OpenDialect / dialect_test.go 5 例：解析/双路径 parity/空DSN/未知驱动/未知方言；迁移文件拆分随 M1-02 落——本项只做接缝与二参化，M1-02 承接迁移拆分）
 - [ ] APP-M1-02 [P0] 双库六表迁移：users/apps/app_secrets/app_events/app_deliveries/cleanup_state（DDL 按 design §3.2；sqlite 版 BOOLEAN↔INTEGER/JSONB↔TEXT 对齐）；docker compose 起 postgres 15 跑迁移 + sqlite 跑迁移双双 EXIT 0
 - [ ] APP-M1-03 [P1] appid/secret 生成器：`her_`+16位 crockford base32 / `her_sk_`+32B base64url；sha256 哈希落库 + 一次性明文返回；单测覆盖唯一性/前缀/长度
 - [ ] APP-M1-04 [P1] app_secrets 双 key 轮换 API（≤2 active）：create/rotate/revoke + 吊销即时生效（实时读）；单测：轮换后旧 key 仍认证、吊销后立即 401
