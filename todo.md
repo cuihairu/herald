@@ -44,7 +44,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 
 ### M2 用户注册（可测试=注册→登录→建 app 闭环）
 
-- [ ] APP-M2-01 [P0] users 表迁移 + `POST /api/v1/auth/register`（bcrypt + IP 限流复用 login limiter 模式 + registration 开关 open/approval）
+- [x] APP-M2-01 [P0] users 表迁移 + `POST /api/v1/auth/register`（bcrypt + IP 限流复用 login limiter 模式 + registration 开关 open/approval）(9a3078f；证据：core/auth 注册 8 用例 + store 双库 CreateUser/唯一冲突 + api 注册→登录→建 app 闭环测试全绿)
 - [ ] APP-M2-02 [P1] approval 模式：status=pending + 管理员放行 API + pending 用户登录拒绝文案
 - [ ] APP-M2-03 [P1] console JWT 鉴权中间件（复用 core/auth）+ owner 级资源隔离测试（A 用户读不到 B 的 app）
 
