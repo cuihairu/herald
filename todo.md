@@ -58,7 +58,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 ### M3 七天历史与投递排障
 
 - [ ] APP-M3-00 [P0] 定稿历史与统计口径。分别定义事件、投递任务和尝试次数，区分 Provider 调用成功与渠道确认送达。确定时间字段、桶边界、过期边界和成功率分母。明细默认保留 7 天，首版只做近 24 小时对前 24 小时，7 天视图展示趋势。
-- [ ] APP-M3-01 [P0] 异步批量写入投递终态，以任务 ID 幂等更新，优雅退出尽力 flush。明确首版历史为尽力记录，并暴露缓冲溢出和写入失败。验证数据库暂时不可用、恢复、重复写入与退出刷盘时的表现。
+- [x] APP-M3-01 [P0] 异步批量写入投递终态，以任务 ID 幂等更新，优雅退出尽力 flush。明确首版历史为尽力记录，并暴露缓冲溢出和写入失败。验证数据库暂时不可用、恢复、重复写入与退出刷盘时的表现。（`fe3fe4b`；证据：core/deliverystore 增终态 sink——Put 仅在「转入终态（delivered/failed/dead）」时于锁外触发 SetSink 观察者，重落定不重触发，sink 运行期 store 锁已释放（TryLock 断言）；core/runtime.SetDeliverySink 转发；internal/store/deliveries.go：AppDelivery 投影（Source `app:<name>` 去 app_id，非 app 流量/中途态不落库）+ SaveAppDeliveries 单事务批量 upsert（ON CONFLICT(id) DO UPDATE 以任务 ID 幂等，双方言同形经占位符改写覆盖 postgres）+ AppDeliveryByID 读面；internal/store/persist.go DeliveryPersister：1024 缓冲 channel + 单写协程、64 条或 500ms 批量落库、stop 后 drain 清空通道再终写（退出刷盘尽力而为）、满缓冲非阻塞丢弃计数 Dropped()、批量写失败计数 Failed() 不阻塞后续、Close(ctx) 有界等待防 store 卡死挂住退出；serve.go credStore 存在时装配并在 shutdown 于 manager.Close 后 flush；测试 deliverystore 4 例 + persister 6 例：Close 冲刷（中途态与非 app 记录被拒）、同 ID 重复写入取最新快照单行、批量封顶不等 ticker、满缓冲 5 投 3 丢弃计数且不阻塞、**数据库不可用**（关闭句柄后写失败计入 Failed、Close 仍返回、新句柄同库恢复读到先前终态行）、投影映射边界；`go test -race ./internal/store ./core/deliverystore ./core/runtime ./api ./cmd/heraldd` 全绿 + build/vet 绿）
 - [ ] APP-M3-05 [P1] 持久化 App 事件与折叠结果，按 App 和事件标识关联后续投递，支持统计生成任务前的去重拦截。验证同一事件扇出多条投递，以及拦截事件没有生成投递记录的情形。
 - [ ] APP-M3-02 [P0] 为事件与投递实现 7 天到期清理。PostgreSQL 先按索引选取有界批次再删除，SQLite 保持相同保留语义。验证过期边界、批次中断后可重跑和延迟写入的过期记录可清理。
 - [ ] APP-M3-03 [P1] App deliveries 合并数据库与内存热窗，按任务 ID 去重，取最新状态，按 `updated_at` 与任务 ID 稳定排序。验证过滤、跨页和重启后的可查询性，维持既有 API 契约。

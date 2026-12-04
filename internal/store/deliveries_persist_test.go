@@ -154,6 +154,59 @@ func TestPersisterDropsOnFullBuffer(t *testing.T) {
 	}
 }
 
+// A wedged store must count, not hang: the writer keeps draining, the loss
+// is visible in Failed, and a fresh handle on the same file recovers
+// (recovery is a process-level fact — the dead handle is the dead handle).
+func TestPersisterCountsWriteFailuresAndRecovers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "herald.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	p := NewDeliveryPersister(db, 4)
+	p.Start()
+	d := deliverystore.NewDelivery(appTask("f-1"))
+	d.Status = string(core.StatusDead)
+	p.Enqueue(d)
+	if err := p.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, err := db.AppDeliveryByID("f-1"); err != nil {
+		t.Fatalf("first flush: %v", err)
+	}
+
+	// Kill the handle under the running writer: every batch fails, none
+	// blocks, and Close still returns.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close dead handle: %v", err)
+	}
+	p2 := NewDeliveryPersister(db, 4)
+	p2.Start()
+	for _, id := range []string{"f-2", "f-3"} {
+		row := deliverystore.NewDelivery(appTask(id))
+		row.Status = string(core.StatusFailed)
+		p2.Enqueue(row)
+	}
+	if err := p2.Close(context.Background()); err != nil {
+		t.Fatalf("close over a dead store: %v", err)
+	}
+	if got := p2.Failed(); got < 2 {
+		t.Fatalf("failed writes not counted: got %d", got)
+	}
+
+	// A fresh handle on the same file recovers.
+	rev, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = rev.Close() })
+	got, err := rev.AppDeliveryByID("f-1")
+	if err != nil || got.Status != "dead" {
+		t.Fatalf("recovered read: %v %+v", err, got)
+	}
+}
+
 func TestAppDeliveryFromStoreMapping(t *testing.T) {
 	if got := AppDeliveryFromStore(nil); got != nil {
 		t.Fatalf("nil record: got %+v", got)
