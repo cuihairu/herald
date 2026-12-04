@@ -62,31 +62,9 @@ var migrateFunc = func(ex executor) error { return runMigrations(ex) }
 // randRead 是熵源接缝；默认 crypto/rand。
 var randRead = rand.Read
 
-// Open creates (or opens) the sqlite database and runs migrations.
-func Open(path string) (*DB, error) {
-	handle, err := sql.Open(sqliteDriver, path)
-	if err != nil {
-		return nil, fmt.Errorf("store: open %s: %w", path, err)
-	}
-	// modernc/sqlite serializes writes per connection; a small pool plus
-	// a busy timeout keeps concurrent API traffic from tripping SQLITE_BUSY.
-	handle.SetMaxOpenConns(1)
-	for _, pragma := range []string{
-		"PRAGMA busy_timeout = 5000",
-		"PRAGMA journal_mode = WAL",
-	} {
-		if _, err := handle.Exec(pragma); err != nil {
-			_ = handle.Close()
-			return nil, fmt.Errorf("store: pragma: %w", err)
-		}
-	}
-	db := &DB{sql: handle}
-	if err := migrateFunc(handle); err != nil {
-		_ = handle.Close()
-		return nil, err
-	}
-	return db, nil
-}
+// Open moved to dialect.go (OpenDialect) as part of APP-M1-01; the legacy
+// sqlite entry point now forwards through the dialect seam so the postgres
+// leg shares one migration/pooling path. No local definition remains.
 
 // executor 是迁移的依赖接缝：生产传 *sql.DB，测试传失败桩。
 type executor interface {
