@@ -345,8 +345,59 @@ brief:
 | M4 统计面 | console stats API（SQL 聚合）+ Dashboard「我的应用」列表/详情/趋势图 | M3 |
 | M5 简报 | core/brief Loop + 失败 TOP 归并 + 自投递 + per-app 开关 | M4 |
 | M6 签名增强 | X-Herald-Signature 校验（Stripe 格式）+ per-app 开关 + nonce LRU | M1 |
+| M7 移动端服务面 | `POST /api/v1/mobile/register-device`（user JWT + platform + push_token 绑 user）+ `hmspush` provider（鸿蒙 Push Kit，AGC REST 上行）+ 设备表（user_devices） | M2 |
+| M8 Android 客户端 | `apps/android`：Kotlin + Jetpack Compose；FCM（海外）/JPush（国内）；登录/通知列表/统计/推送接收 | M7 |
+| M9 iOS 客户端 | `apps/ios`：Swift + SwiftUI；APNs；功能同 M8 | M7 |
+| M10 鸿蒙客户端 | `apps/harmony`：ArkTS + ArkUI（HarmonyOS NEXT 纯血）；Push Kit；功能同 M8 | M7 |
 
-每个里程碑验收 = 功能走查 + `go test ./...` 全绿 + dashboard 对应页面真机截图。
+每个里程碑验收 = 功能走查 + `go test ./...` 全绿 + dashboard 对应页面真机截图；移动端里程碑（M8-M10）验收 = 真机安装包安装 + 登录收推送 + 列表/统计页截图。
+
+---
+
+## 8.1 移动端（Android / iOS / 鸿蒙，原生三端）
+
+用户令 2026-12-04：移动端 Android / iOS / 鸿蒙全部**原生开发**，不用跨端框架（Flutter/RN/uni-app 均否）。
+
+### 目录结构
+
+```
+apps/                      # 移动端（原生三端，每端独立工程）
+├── android/               # Kotlin + Jetpack Compose（Gradle/AGP）
+├── ios/                   # Swift + SwiftUI（Xcode/SwiftPM）
+├── harmony/               # ArkTS + ArkUI（DevEco Studio/hvigor）
+└── shared/                # 三端共享物：API 约定、推送协议、设计 tokens
+```
+
+- `apps/` 与 `apps-sdk/`（服务端 Go 集成 SDK）职责不同、互不引用；README 注明避免混淆。
+- Go CI 零改动（`go build ./...` 天然忽略非 Go 目录）；三端各挂独立 CI job，照 `dashboard/` 先例（`working-directory` 隔离）：
+  - android：GitHub Actions ubuntu（`./gradlew assembleDebug test`）
+  - ios：macOS runner（`xcodebuild test`，注意计费高于 ubuntu）
+  - harmony：**自托管 runner**（fleet 的 Windows 机装 DevEco CLI，`hvigorw assembleHap`；GitHub 无预装鸿蒙工具链）
+
+### 三端技术栈与推送通道
+
+| 端 | 语言/UI | 推送 | 构建 |
+|---|---|---|---|
+| Android | Kotlin + Jetpack Compose | FCM（海外）/ JPush·个推（国内，服务端已有 provider） | Gradle + AGP |
+| iOS | Swift + SwiftUI | APNs（服务端已有 provider） | Xcode + SwiftPM |
+| 鸿蒙 | ArkTS + ArkUI（HarmonyOS NEXT 纯血） | **Push Kit（华为 AGC）**——服务端缺此 provider，M7 补 `hmspush` | DevEco + hvigor |
+
+鸿蒙要点：HarmonyOS NEXT 脱离 AOSP，Android APK 无法安装，必须独立 ArkTS 工程；Push Kit 需华为开发者账号 + AppGallery Connect 配置。
+
+### 第一版功能范围（三端一致，刻意收窄）
+
+1. 登录（用户账号，复用 core/auth JWT——移动端是 Herald 的**客户端**，不是集成方 app，不走 appid/secret 签名）
+2. 通知列表（app 推送历史，复用 console deliveries API）
+3. 统计与简报查看（复用 console stats API）
+4. 推送接收 + 点击跳转（device token 绑 user_id）
+
+**不做进端上**：渠道模板管理、创建 app、策略配置——管理动作留在 Web Console。
+
+### 服务端新增面（M7）
+
+- `POST /api/v1/mobile/register-device`：user JWT 鉴权，body = platform(android/ios/harmony) + push_token + app_version；落 `user_devices` 表（user_id, platform, push_token, last_seen_at）
+- `hmspush` provider：对齐 AGC Push Kit REST（OAuth2 服务端凭证 + 消息上行），配置字段 `{project_id, client_id, client_secret, endpoint}`
+- 下发路由：按 user 的 devices 逐端分发（同一用户多设备全推，与现有 audience 渠道选择正交）
 
 ---
 
@@ -358,3 +409,5 @@ brief:
 - 公开 pk/sk 双 key 拆分（Novu inbox 模式）：等订阅者客户端面（inbox）立项时一并设计。
 - MySQL/MongoDB 等其他库：只保 PG + sqlite 两档（用户令「至少支持 PG」），不加第三方言。
 - 在线 sqlite→PG 迁移工具：存量用户用 pgloader 一次性自迁，不开发迁移器。
+- 跨端移动框架（Flutter/React Native/uni-app/KMP）：用户令 2026-12-04，三端一律原生。
+- 鸿蒙兼容 HarmonyOS 4 及以下（可跑 APK 的版本）：只做 HarmonyOS NEXT 纯血 ArkTS，双工程不维护。
