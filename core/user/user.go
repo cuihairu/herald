@@ -197,6 +197,30 @@ func (m *Manager) CreateUser(username, password, role string) error {
 	return nil
 }
 
+// CreateUserWithHash registers a user from an already-hashed credential.
+// Self-registration hashes the password once and reuses the digest across
+// the in-memory table, the users table, and the persisted credential, so
+// re-hashing here would double the bcrypt latency for no gain. The hash
+// must be in the stored format (bcrypt "$2…"); verification goes through
+// the same compare path as CreateUser's output.
+func (m *Manager) CreateUserWithHash(username, hash, role string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.users[username]; exists {
+		return fmt.Errorf("user already exists: %s", username)
+	}
+
+	m.users[username] = &User{
+		ID:        generateID(),
+		Username:  username,
+		Password:  hash,
+		Role:      role,
+		CreatedAt: time.Now(),
+	}
+	return nil
+}
+
 // ListUsers returns all users
 func (m *Manager) ListUsers() []*User {
 	m.mu.RLock()

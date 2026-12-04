@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/cuihairu/herald/core/auth"
 )
 
 // APP-M1-02 acceptance: the postgres dialect migration script must run on a
@@ -239,5 +242,41 @@ func TestPostgresMigrations(t *testing.T) {
 	}
 	if legacyID != "key_m1_02" || legacyName != "m1-02-postgres" || legacyCreated != 1700000100 || legacyRevoked != 0 {
 		t.Errorf("legacy api_keys round-trip wrong: got (%s %s %d %d)", legacyID, legacyName, legacyCreated, legacyRevoked)
+	}
+}
+
+// TestPostgresCreateUser is the registration-face leg (APP-M2-01): the
+// users-table write path and, critically, the unique-violation mapping —
+// postgres reports "duplicate key value violates unique constraint" while
+// sqlite reports "UNIQUE constraint failed", so ErrUsernameTaken must come
+// back on both.
+func TestPostgresCreateUser(t *testing.T) {
+	dsn := os.Getenv(pgTestDSNEnv)
+	if dsn == "" {
+		dsn = pgTestDSNDefault
+	}
+	if !postgresReachable(t, dsn) {
+		t.Skipf("postgres unreachable at %s (start deploy/postgres-compose.yml to run this leg)", dsn)
+	}
+
+	db, err := OpenDialect(DialectPostgres, dsn)
+	if err != nil {
+		t.Fatalf("OpenDialect(postgres): %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.sql.Exec(`TRUNCATE TABLE users CASCADE`); err != nil {
+		t.Fatalf("truncate users: %v", err)
+	}
+
+	if err := db.CreateUser("pg-m2-01@example.test", "$2$bcrypt-fixture", UserStatusPending); err != nil {
+		t.Fatalf("create on pg: %v", err)
+	}
+	status, ok, err := db.UserStatus("pg-m2-01@example.test")
+	if err != nil || !ok || status != UserStatusPending {
+		t.Fatalf("status on pg: ok=%v status=%q err=%v", ok, status, err)
+	}
+	if err := db.CreateUser("pg-m2-01@example.test", "$2$other", UserStatusActive); !errors.Is(err, auth.ErrUsernameTaken) {
+		t.Fatalf("duplicate on pg: expected auth.ErrUsernameTaken, got %v", err)
 	}
 }

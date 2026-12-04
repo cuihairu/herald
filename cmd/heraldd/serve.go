@@ -28,8 +28,8 @@ import (
 	"github.com/cuihairu/herald/core/template"
 	"github.com/cuihairu/herald/core/websocket"
 	"github.com/cuihairu/herald/core/worker"
-	"github.com/cuihairu/herald/internal/logger"
 	"github.com/cuihairu/herald/internal/appplatform"
+	"github.com/cuihairu/herald/internal/logger"
 	"github.com/cuihairu/herald/internal/store"
 	builtinregistry "github.com/cuihairu/herald/providers/builtin/registry"
 	"github.com/cuihairu/herald/providers/builtin/telegram"
@@ -190,6 +190,11 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		a.SetAPIKeyHashes(cs)
 		credStore = cs
 	}
+
+	// Self-registration (§6 app_platform.registration): accounts persist
+	// in the same credential store, so without one the register endpoint
+	// answers 503 rather than minting accounts that die on restart.
+	a.SetRegistration(cfg.AppPlatform.Registration, credStore)
 
 	// Create template manager
 	templateMgr := template.NewManager()

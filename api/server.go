@@ -278,6 +278,7 @@ func NewServer(config *Config) *Server {
 	// Public endpoints
 	mux.HandleFunc("/api/v1/status", s.handleStatus)
 	mux.HandleFunc("/api/v1/auth/login", s.auth.HandleLogin)
+	mux.HandleFunc("/api/v1/auth/register", s.auth.HandleRegister)
 	mux.HandleFunc("/api/v1/auth/refresh", s.auth.HandleRefresh)
 	mux.HandleFunc("/api/v1/auth/me", s.auth.HandleMe)
 	mux.HandleFunc("/api/v1/auth/password", s.withAuth(s.auth.HandlePasswordChange))

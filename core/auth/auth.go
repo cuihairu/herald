@@ -40,6 +40,13 @@ type Auth struct {
 	// dynamicKeys supplies the active sha-256 hashes of store-minted
 	// keys; nil keeps authentication config-static-keys only.
 	dynamicKeys APIKeyHashes
+	// registration face (APP-M2-01). Empty mode keeps the design default
+	// (open). A nil userStore keeps /auth/register answering 503 —
+	// self-service accounts must survive restarts, so memory-only
+	// registration is refused rather than silently lossy.
+	registration   string
+	userStore      UserStore
+	registerLimits *loginRateLimiter
 }
 
 // PasswordStore persists password hashes beyond the process lifetime.
@@ -105,7 +112,10 @@ func New(config *Config) *Auth {
 		apiKeys:     apiKeys,
 		enabled:     config.Enabled,
 		loginLimits: newLoginRateLimiter(config.LoginRate, config.LoginBurst),
-		adminUsers:  adminUsers,
+		// Registration shares the login knobs but owns a separate bucket
+		// table keyed by client IP only (design §7: 注册接口单独限流).
+		registerLimits: newLoginRateLimiter(config.LoginRate, config.LoginBurst),
+		adminUsers:     adminUsers,
 	}
 }
 

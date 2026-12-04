@@ -52,6 +52,16 @@ type AppConfig struct {
 	Tokens []AppTokenConfig `yaml:"tokens"`
 }
 
+// AppPlatformConfig is the §6 app-platform section: the self-service
+// registration face and its knobs.
+type AppPlatformConfig struct {
+	// Registration controls POST /api/v1/auth/register: "open" activates
+	// accounts immediately, "approval" lands them pending until an
+	// administrator approves (the approval face is APP-M2-02). Empty keeps
+	// the design default "open". Unknown values refuse to start.
+	Registration string `yaml:"registration"`
+}
+
 // Config is the herald configuration
 type Config struct {
 	Server    ServerConfig              `yaml:"server"`
@@ -89,6 +99,10 @@ type Config struct {
 	// There is no runtime way to mint a first token, so every namespace
 	// starts with at least one.
 	Apps map[string]AppConfig `yaml:"apps"`
+	// AppPlatform is the §6 self-service app platform section. M2-01
+	// lands the registration switch; the remaining knobs arrive with
+	// their milestones.
+	AppPlatform AppPlatformConfig `yaml:"app_platform"`
 	// Sources configures the §8 来源适配器 (关系详设): the platform entry
 	// points that converge follow/unfollow/check actions onto the
 	// registries. Disabled (the zero value) keeps every source endpoint
@@ -635,6 +649,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Auth.Enabled && len(c.Auth.APIKeys) == 0 && len(c.Auth.AdminUser) == 0 {
 		return fmt.Errorf("auth enabled but no api_keys or admin_user configured")
+	}
+	switch c.AppPlatform.Registration {
+	case "", "open", "approval":
+	default:
+		return fmt.Errorf("app_platform.registration %q is invalid (want open or approval)", c.AppPlatform.Registration)
 	}
 	// The worker management channel drives register/heartbeat/ack/event and
 	// hub mutation. Binding it beyond loopback without a shared token lets
