@@ -181,7 +181,7 @@ func TestCreateAppWithSecretStoresHashOnly(t *testing.T) {
 	wantHash := sha256Hex(created.Secret)
 	var (
 		storedHash, summary, scopes, status string
-		secretAppID                           string
+		secretAppID                         string
 	)
 	if err := db.sql.QueryRow(
 		`SELECT secret_hash, summary, scopes, status, app_id FROM app_secrets WHERE app_id = ?`,

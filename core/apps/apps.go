@@ -8,6 +8,7 @@ package apps
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -94,17 +95,28 @@ func (s Scopes) Strings() []string {
 	return res
 }
 
-// Token is one app credential: the bearer secret as configured plus the
-// permission set it carries. Secrets stay plaintext in config, the same
-// precedent as auth.api_keys.
+// Token is one app credential plus the permission set it carries. Config
+// seeds keep the plaintext (same precedent as auth.api_keys); runtime
+// credentials carry Hashed=true and hold the sha256 hex digest instead —
+// the store never releases plaintexts, so the registry must not need them.
 type Token struct {
 	Secret string
 	Scopes Scopes
+	// Hashed marks Secret as a sha256 hex digest of the bearer value.
+	Hashed bool
 }
 
-// App is one integration namespace: its name bounds everything the app
-// registers (categories, templates, policies — later increments), and
-// its tokens are the only keys that act inside it.
+// equalSecret reports whether the presented bearer value matches this
+// token, in constant time for both shapes: plaintext tokens hash both
+// sides, digest tokens compare the presented value's digest against the
+// stored one.
+func (t Token) equalSecret(presented string) bool {
+	if !t.Hashed {
+		return constantTimeEqual(t.Secret, presented)
+	}
+	sum := sha256.Sum256([]byte(presented))
+	return subtle.ConstantTimeCompare([]byte(t.Secret), []byte(hex.EncodeToString(sum[:]))) == 1
+}
 type App struct {
 	Name       string
 	tokens     []Token
@@ -114,6 +126,10 @@ type App struct {
 	// callback is the §13.5 webhook callback face configuration; nil
 	// means the app receives no callbacks.
 	callback *Callback
+	// disabled marks a namespace taken off the authentication path
+	// (runtime face, APP-M1-05). The app still answers Exists/Names so
+	// the console keeps seeing it; only Authenticate refuses.
+	disabled bool
 }
 
 // ScopesFor resolves a bearer secret to the permission set it holds in
@@ -121,7 +137,7 @@ type App struct {
 // secrets, so there is exactly one.
 func (a *App) ScopesFor(secret string) (Scopes, bool) {
 	for _, t := range a.tokens {
-		if constantTimeEqual(t.Secret, secret) {
+		if t.equalSecret(secret) {
 			return t.Scopes, true
 		}
 	}
@@ -279,7 +295,7 @@ func (r *Registry) Authenticate(app, secret string) (Scopes, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	a, ok := r.apps[app]
-	if !ok {
+	if !ok || a.disabled {
 		return nil, false
 	}
 	return a.ScopesFor(secret)

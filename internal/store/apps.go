@@ -162,8 +162,8 @@ func (db *DB) CreateAppWithSecret(ownerUserID, displayName string) (*CreatedApp,
 // AppByAppID loads a registered app by its public identifier.
 func (db *DB) AppByAppID(appID string) (*App, error) {
 	var (
-		app      App
-		created  int64
+		app     App
+		created int64
 	)
 	err := db.sql.QueryRow(
 		`SELECT app_id, owner_user_id, display_name, environment, status, created_at
@@ -177,6 +177,28 @@ func (db *DB) AppByAppID(appID string) (*App, error) {
 	}
 	app.CreatedAt = time.Unix(created, 0)
 	return &app, nil
+}
+
+// DisableApp flips the app row out of the authentication path; its rows
+// stay for audit and re-enablement. Unknown apps are ErrNotFound.
+func (db *DB) DisableApp(appID string) error {
+	return db.setAppStatus(appID, "disabled")
+}
+
+// EnableApp flips a disabled app back into service.
+func (db *DB) EnableApp(appID string) error {
+	return db.setAppStatus(appID, "enabled")
+}
+
+func (db *DB) setAppStatus(appID, status string) error {
+	res, err := db.sql.Exec(`UPDATE apps SET status = ? WHERE app_id = ?`, status, appID)
+	if err != nil {
+		return fmt.Errorf("store: set app status: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // isUniqueViolation recognises a uniqueness clash across the two dialects

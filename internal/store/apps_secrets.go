@@ -117,14 +117,15 @@ func (db *DB) RotateAppSecret(appID string) (*CreatedAppSecret, error) {
 }
 
 // VerifyAppSecret answers whether this app+credential pair authenticates
-// right now. It reads live (no cache): a revoked key fails on the very
-// next call, which is what turns revoke into an immediate 401 at the API
-// layer. Store failure fails closed.
+// right now. It reads live (no cache): a revoked key or a disabled app
+// fails on the very next call, which is what turns revoke/disable into an
+// immediate 401 at the API layer. Store failure fails closed.
 func (db *DB) VerifyAppSecret(appID, plain string) (bool, error) {
 	hash := sha256Hex(plain)
 	var one int
 	err := db.sql.QueryRow(
-		`SELECT 1 FROM app_secrets WHERE app_id = ? AND secret_hash = ? AND status = 'active'`,
+		`SELECT 1 FROM app_secrets s JOIN apps a ON a.app_id = s.app_id
+		 WHERE s.app_id = ? AND s.secret_hash = ? AND s.status = 'active' AND a.status = 'enabled'`,
 		appID, hash,
 	).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -173,8 +174,8 @@ func (db *DB) ListAppSecrets(appID string) ([]*AppSecret, error) {
 	secrets := []*AppSecret{}
 	for rows.Next() {
 		var (
-			s                     AppSecret
-			scopesRaw             string
+			s                      AppSecret
+			scopesRaw              string
 			created, revoked, used sql.NullInt64
 		)
 		if err := rows.Scan(&s.ID, &s.AppID, &s.Summary, &scopesRaw, &s.Status, &created, &revoked, &used); err != nil {
