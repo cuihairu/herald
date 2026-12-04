@@ -591,6 +591,14 @@ func (m *Manager) settle(task *core.DeliveryTask, deliverErr error) error {
 	return deliverErr
 }
 
+// SetDeliverySink wires the terminal-transition observer (APP-M3-01): the
+// async history writer registers before traffic flows so every settled
+// delivery reaches it. The delivery store forwards the record; nil
+// unregisters.
+func (m *Manager) SetDeliverySink(fn func(*deliverystore.Delivery)) {
+	m.deliveryStore.SetSink(fn)
+}
+
 // Enable enables a provider instance.
 func (m *Manager) Enable(name string) error {
 	m.mu.Lock()

@@ -20,6 +20,31 @@ type Store struct {
 	// drops first when the limit is exceeded.
 	order []string
 	limit int
+	// sink observes terminal transitions (APP-M3-01): the async history
+	// writer registers it so a settled delivery lands in the store's
+	// history table. Nil keeps the store observer-free.
+	sink func(*Delivery)
+}
+
+// IsTerminal reports whether the status ends the lifecycle: no further
+// transition follows (delivered, failed, dead). Queued/delivering/
+// retrying rows keep moving and are not worth persisting.
+func IsTerminal(status string) bool {
+	switch status {
+	case string(core.StatusDelivered), string(core.StatusFailed), string(core.StatusDead):
+		return true
+	}
+	return false
+}
+
+// SetSink registers the terminal-transition observer. The sink runs
+// synchronously on the Put caller's goroutine (outside the store lock),
+// so it must be cheap and non-blocking — the history writer's Enqueue
+// is exactly that: a hand-off onto a buffered channel.
+func (s *Store) SetSink(fn func(*Delivery)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sink = fn
 }
 
 // Delivery is the authoritative state-machine record of one delivery task.
@@ -67,21 +92,36 @@ func New(limit int) *Store {
 // same row in place, so one task keeps exactly one row for its whole
 // lifecycle.
 func (s *Store) Put(d *Delivery) {
+	// The sink fires outside the lock (SetSink takes the same lock). The
+	// record is the stored row itself; each transition writes a fresh
+	// record (NewDelivery), so nothing mutates it behind the sink.
+	fire := false
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if d.UpdatedAt.IsZero() {
 		d.UpdatedAt = time.Now()
 	}
-	if _, ok := s.items[d.ID]; !ok {
+	prev, had := s.items[d.ID]
+	if !had {
 		s.order = append(s.order, d.ID)
 	}
 	s.items[d.ID] = d
+
+	// Terminal only on the transition into it: a re-settled row (defensive
+	// — the state machine settles once) must not re-fire the sink.
+	fire = s.sink != nil && IsTerminal(d.Status) && !(had && IsTerminal(prev.Status))
 
 	for len(s.order) > s.limit {
 		drop := s.order[0]
 		s.order = s.order[1:]
 		delete(s.items, drop)
+	}
+
+	s.mu.Unlock()
+
+	if fire {
+		s.sink(d)
 	}
 }
 

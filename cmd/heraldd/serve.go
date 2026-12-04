@@ -60,6 +60,10 @@ type serveDeps struct {
 	digestLock     *digest.LeaderLock
 	reconciler     *audience.Reconciler
 	reconcileLock  *digest.LeaderLock
+	// deliveryPersister is the app-history writer (APP-M3-01): terminal
+	// delivery snapshots land in app_deliveries on its own goroutine.
+	// nil unless a credential store is configured.
+	deliveryPersister *store.DeliveryPersister
 
 	// closers run in reverse order when the serve session ends or assembly
 	// fails, so every opened resource (queue, credential store) is released
@@ -201,6 +205,16 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		a.SetRegistration(cfg.AppPlatform.Registration, credStore)
 	} else {
 		a.SetRegistration(cfg.AppPlatform.Registration, nil)
+	}
+
+	// App history (§3.1, APP-M3-01): terminal delivery snapshots persist on
+	// one background writer so the delivery chain never blocks on the
+	// store. Needs both the runtime and a store, so the sink wires here.
+	if credStore != nil {
+		persister := store.NewDeliveryPersister(credStore, 0)
+		persister.Start()
+		manager.SetDeliverySink(persister.Enqueue)
+		deps.deliveryPersister = persister
 	}
 
 	// Create template manager
@@ -701,6 +715,13 @@ func (d *serveDeps) shutdown() {
 
 	_ = d.srv.Shutdown(shutdownCtx)
 	_ = d.manager.Close(shutdownCtx)
+	// The history writer flushes what is still buffered before exit
+	// (best effort — a wedged store returns ctx's error, not a hang).
+	if d.deliveryPersister != nil {
+		if err := d.deliveryPersister.Close(shutdownCtx); err != nil {
+			logger.Error("delivery history flush did not finish", "error", err)
+		}
+	}
 	_ = d.wsServer.Stop()
 	// Stops upgrade timers; pending records stay persisted for the next
 	// run to restore and judge.
