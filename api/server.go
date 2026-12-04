@@ -292,6 +292,9 @@ func NewServer(config *Config) *Server {
 	mux.HandleFunc("DELETE /api/v1/console/apps/{id}/secrets/{sid}", s.withAuth(s.handler.HandleConsoleAppSecretByID))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/disable", s.withAuth(s.handler.HandleConsoleAppStatus))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/enable", s.withAuth(s.handler.HandleConsoleAppStatus))
+	// Registration approval face (APP-M2-02): operator queue and approval.
+	mux.HandleFunc("GET /api/v1/console/users", s.withAuth(s.handler.HandleConsoleUsers))
+	mux.HandleFunc("POST /api/v1/console/users/{username}/approve", s.withAuth(s.handler.HandleConsoleUserApprove))
 
 	// Protected endpoints
 	mux.HandleFunc("/api/v1/notify", s.withAuth(s.handleNotify))

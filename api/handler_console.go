@@ -208,3 +208,47 @@ func (h *Handler) HandleConsoleAppStatus(w http.ResponseWriter, r *http.Request)
 	}
 	h.respondJSON(w, &Response{Code: 0, Message: "ok", Data: app})
 }
+
+// HandleConsoleUsers lists the registration-approval queue (GET
+// /api/v1/console/users): every pending user, oldest first (APP-M2-02).
+func (h *Handler) HandleConsoleUsers(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	pending, err := h.consoleDB.PendingUsers()
+	if err != nil {
+		h.respondError(w, http.StatusInternalServerError, "failed to list pending users")
+		return
+	}
+	h.respondJSON(w, &Response{
+		Code:    0,
+		Message: "ok",
+		Data:    map[string]interface{}{"users": pending, "count": len(pending)},
+	})
+}
+
+// HandleConsoleUserApprove approves a pending registration (POST
+// /api/v1/console/users/{username}/approve): the users row moves to
+// active and login opens (idempotent — approving an active user is a
+// no-op 200; an unknown username is 404).
+func (h *Handler) HandleConsoleUserApprove(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	username := r.PathValue("username")
+	if username == "" {
+		h.respondError(w, http.StatusBadRequest, "username is required")
+		return
+	}
+	if err := h.consoleDB.SetUserStatus(username, store.UserStatusActive); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "unknown user: "+username)
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to approve user")
+		return
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok"})
+}

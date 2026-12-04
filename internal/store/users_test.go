@@ -89,3 +89,56 @@ func TestUserStatusMissing(t *testing.T) {
 		t.Fatal("missing user reported ok")
 	}
 }
+
+func TestPendingUsersAndSetUserStatus(t *testing.T) {
+	db := tempStore(t)
+	defer func() { _ = db.Close() }()
+
+	// Second-granularity created_at ties are broken by username; pin
+	// distinct timestamps so the order assertion is deterministic.
+	for i, name := range []string{"zed@example.test", "amy@example.test", "mid@example.test"} {
+		if err := db.CreateUser(name, "$2$hash", UserStatusPending); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if _, err := db.exec(`UPDATE users SET created_at = ? WHERE username = ?`, int64(1700000000+i), name); err != nil {
+			t.Fatalf("pin created_at %s: %v", name, err)
+		}
+	}
+	if err := db.CreateUser("done@example.test", "$2$hash", UserStatusActive); err != nil {
+		t.Fatalf("create active: %v", err)
+	}
+
+	pending, err := db.PendingUsers()
+	if err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	want := []string{"zed@example.test", "amy@example.test", "mid@example.test"}
+	if len(pending) != len(want) {
+		t.Fatalf("pending list: got %v, want %v", pending, want)
+	}
+	for i := range want {
+		if pending[i] != want[i] {
+			t.Fatalf("pending order: got %v, want %v", pending, want)
+		}
+	}
+
+	// Approval drops the user from the queue.
+	if err := db.SetUserStatus("amy@example.test", UserStatusActive); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	status, ok, _ := db.UserStatus("amy@example.test")
+	if !ok || status != UserStatusActive {
+		t.Fatalf("approved status: ok=%v status=%q", ok, status)
+	}
+	pending, _ = db.PendingUsers()
+	for _, name := range pending {
+		if name == "amy@example.test" {
+			t.Fatalf("approved user still pending: %v", pending)
+		}
+	}
+
+	// Unknown usernames are ErrNotFound, not a silent no-op.
+	if err := db.SetUserStatus("ghost@example.test", UserStatusActive); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown user: expected ErrNotFound, got %v", err)
+	}
+}

@@ -543,6 +543,28 @@ func (a *Auth) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Registration-status gate (APP-M2-02): pending accounts wait for
+	// approval and disabled ones were revoked. The check runs before
+	// bcrypt — a refusal here must not pay the hash cost, and an unknown
+	// (row-less) username falls through to the normal 401 path.
+	if a.userStore != nil {
+		status, ok, err := a.userStore.UserStatus(req.Username)
+		if err != nil {
+			a.respondError(w, http.StatusInternalServerError, "login unavailable")
+			return
+		}
+		if ok {
+			switch status {
+			case UserStatusPending:
+				a.respondError(w, http.StatusForbidden, "account pending approval")
+				return
+			case UserStatusDisabled:
+				a.respondError(w, http.StatusForbidden, "account disabled")
+				return
+			}
+		}
+	}
+
 	// Authenticate user
 	u, err := a.userManager.Authenticate(req.Username, req.Password)
 	if err != nil {

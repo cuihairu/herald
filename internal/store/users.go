@@ -13,13 +13,13 @@ import (
 	"github.com/cuihairu/herald/core/auth"
 )
 
-// User status values on the users table. "pending" accounts wait for an
-// administrator approval (registration mode approval); "disabled" accounts
-// were revoked.
+// User status values on the users table. The canonical spelling lives on
+// core/auth (the login gate compares these); the aliases keep this
+// package's call sites reading naturally.
 const (
-	UserStatusActive   = "active"
-	UserStatusPending  = "pending"
-	UserStatusDisabled = "disabled"
+	UserStatusActive   = auth.UserStatusActive
+	UserStatusPending  = auth.UserStatusPending
+	UserStatusDisabled = auth.UserStatusDisabled
 )
 
 // CreateUser inserts a self-registered platform user. The password hash is
@@ -56,4 +56,41 @@ func (db *DB) UserStatus(username string) (status string, ok bool, err error) {
 		return "", false, fmt.Errorf("store: user status: %w", err)
 	}
 	return status, true, nil
+}
+
+// PendingUsers lists usernames waiting for administrator approval, oldest
+// first — the queue the console approval face (APP-M2-02) shows.
+func (db *DB) PendingUsers() ([]string, error) {
+	rows, err := db.query(
+		`SELECT username FROM users WHERE status = ? ORDER BY created_at, username`, UserStatusPending,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: pending users: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []string{}
+	for rows.Next() {
+		var username string
+		if err := rows.Scan(&username); err != nil {
+			return nil, fmt.Errorf("store: pending users: scan: %w", err)
+		}
+		out = append(out, username)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: pending users: %w", err)
+	}
+	return out, nil
+}
+
+// SetUserStatus moves a user between registration statuses (the approval
+// face activates pending accounts). An unknown username is ErrNotFound.
+func (db *DB) SetUserStatus(username, status string) error {
+	res, err := db.exec(`UPDATE users SET status = ? WHERE username = ?`, status, username)
+	if err != nil {
+		return fmt.Errorf("store: set user status: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

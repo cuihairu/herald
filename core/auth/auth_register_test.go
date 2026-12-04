@@ -58,6 +58,22 @@ func (m *memUserStore) PasswordHash(username string) (string, bool, error) {
 	return h, ok, nil
 }
 
+// UserStatus reads the registration status (the login gate seam).
+func (m *memUserStore) UserStatus(username string) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.status[username]
+	return s, ok, nil
+}
+
+// setStatus moves a registration status (the approval double).
+func (m *memUserStore) setStatus(t *testing.T, username, status string) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.status[username] = status
+}
+
 func newRegisterAuth(t *testing.T, mode string) (*Auth, *memUserStore) {
 	t.Helper()
 	a := New(&Config{

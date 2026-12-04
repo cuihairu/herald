@@ -193,8 +193,15 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 
 	// Self-registration (§6 app_platform.registration): accounts persist
 	// in the same credential store, so without one the register endpoint
-	// answers 503 rather than minting accounts that die on restart.
-	a.SetRegistration(cfg.AppPlatform.Registration, credStore)
+	// answers 503 rather than minting accounts that die on restart. The
+	// nil branch passes a literal nil: a nil *store.DB would arrive as a
+	// typed-nil interface, pass the availability check, and panic the
+	// login gate on its first query.
+	if credStore != nil {
+		a.SetRegistration(cfg.AppPlatform.Registration, credStore)
+	} else {
+		a.SetRegistration(cfg.AppPlatform.Registration, nil)
+	}
 
 	// Create template manager
 	templateMgr := template.NewManager()

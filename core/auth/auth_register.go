@@ -22,6 +22,16 @@ const (
 	RegistrationApproval = "approval"
 )
 
+// users-table registration statuses. Defined here as the canonical
+// spelling; internal/store aliases them so both layers compare the same
+// literals. "pending" accounts wait for administrator approval, "disabled"
+// accounts were revoked.
+const (
+	UserStatusActive   = "active"
+	UserStatusPending  = "pending"
+	UserStatusDisabled = "disabled"
+)
+
 // UserStore persists self-registered platform users (the users table from
 // design §3.2). Implemented by internal/store; the seam keeps core/auth
 // free of the store dependency, same rationale as PasswordStore.
@@ -30,6 +40,11 @@ type UserStore interface {
 	// ErrUsernameTaken when the username already exists (UNIQUE enforcement
 	// is the authority — the in-memory check alone cannot cover restarts).
 	CreateUser(username, passwordHash, status string) error
+	// UserStatus returns the registration status of the username; ok is
+	// false when no users row exists (config-seeded admins get their row
+	// lazily on their first console operation). The login gate consults
+	// this before running bcrypt so pending accounts are refused cheaply.
+	UserStatus(username string) (status string, ok bool, err error)
 }
 
 // ErrUsernameTaken reports a duplicate registration. Defined here so both
