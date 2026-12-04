@@ -105,7 +105,7 @@ func openSQLite(path string) (*DB, error) {
 		}
 	}
 	db := &DB{sql: handle}
-	if err := migrateFunc(handle); err != nil {
+	if err := migrateFunc(DialectSQLite, handle); err != nil {
 		_ = handle.Close()
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func openPostgres(dsn string) (*DB, error) {
 	// when several heraldd processes share one cluster.
 	handle.SetMaxOpenConns(10)
 	db := &DB{sql: handle}
-	if err := migrateFunc(handle); err != nil {
+	if err := migrateFunc(DialectPostgres, handle); err != nil {
 		_ = handle.Close()
 		return nil, err
 	}

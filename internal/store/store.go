@@ -54,44 +54,14 @@ var ErrNotFound = errors.New("store: not found")
 // 错误分支（真实程序里驱动名是编译期常量）。
 var sqliteDriver = "sqlite"
 
-// migrateFunc 是迁移接缝：生产路径即 runMigrations。IF NOT EXISTS 让
-// 同名 view/表冲突静默通过，真实失败只能来自损坏/只读的库文件；测试
-// 在此注入失败以覆盖 Open 的迁移错误分支。
-var migrateFunc = func(ex executor) error { return runMigrations(ex) }
-
 // randRead 是熵源接缝；默认 crypto/rand。
 var randRead = rand.Read
 
 // Open moved to dialect.go (OpenDialect) as part of APP-M1-01; the legacy
 // sqlite entry point now forwards through the dialect seam so the postgres
 // leg shares one migration/pooling path. No local definition remains.
-
-// executor 是迁移的依赖接缝：生产传 *sql.DB，测试传失败桩。
-type executor interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
-
-func runMigrations(ex executor) error {
-	for _, stmt := range []string{
-		`CREATE TABLE IF NOT EXISTS api_keys (
-			id         TEXT PRIMARY KEY,
-			name       TEXT NOT NULL DEFAULT '',
-			prefix     TEXT NOT NULL,
-			hash       TEXT NOT NULL UNIQUE,
-			created_at INTEGER NOT NULL,
-			revoked    INTEGER NOT NULL DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS user_credentials (
-			username TEXT PRIMARY KEY,
-			hash     TEXT NOT NULL
-		)`,
-	} {
-		if _, err := ex.Exec(stmt); err != nil {
-			return fmt.Errorf("store: migrate: %w", err)
-		}
-	}
-	return nil
-}
+// Migrations moved to migrations.go as part of APP-M1-02 (per-dialect
+// embedded scripts); the executor/migrateFunc seams moved with them.
 
 // Close releases the sqlite handle.
 func (db *DB) Close() error {

@@ -1,0 +1,15 @@
+# Local PostgreSQL 15 for the store's postgres-dialect test leg (APP-M1-02).
+# Host port 5433 to stay clear of a machine-local 5432; the data volume
+# lands in ./.pgdata (hidden dot-dir: git-ignored, and hidden from go ./... walking) so the fixture DB survives restarts.
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: herald-test-pg
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./.pgdata:/var/lib/postgresql/data

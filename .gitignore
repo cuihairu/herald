@@ -48,3 +48,6 @@ build/
 
 # Python bytecode from tools/ scripts run ad hoc
 __pycache__/
+
+# Local postgres test-leg data volume (deploy/postgres-compose.yml, hidden from go ./... walking)
+deploy/.pgdata/

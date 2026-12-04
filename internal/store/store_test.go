@@ -201,7 +201,7 @@ func TestOpenReportsMigrationFailure(t *testing.T) {
 	// 损坏或只读的库文件；这里直接在迁移接缝上注入失败，验证 Open 把
 	// 错误上抛并关闭句柄。
 	restore := migrateFunc
-	migrateFunc = func(executor) error { return errors.New("migrate down") }
+	migrateFunc = func(Dialect, executor) error { return errors.New("migrate down") }
 	defer func() { migrateFunc = restore }()
 
 	if _, err := Open(filepath.Join(t.TempDir(), "herald.db")); err == nil {
@@ -297,7 +297,7 @@ func TestActiveKeyHashesPropagatesRowErrorAndKeepsCacheInvalid(t *testing.T) {
 }
 
 func TestMigrateReportsExecutorFailure(t *testing.T) {
-	err := runMigrations(failExecutor{})
+	err := runMigrations(DialectSQLite, failExecutor{})
 	if err == nil {
 		t.Fatal("expected a migrate error from a failing executor")
 	}
