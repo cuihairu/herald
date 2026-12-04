@@ -52,7 +52,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 
 - [x] APP-M2-01 [P0] users 表迁移 + `POST /api/v1/auth/register`（bcrypt + IP 限流复用 login limiter 模式 + registration 开关 open/approval）(9a3078f；证据：core/auth 注册 8 用例 + store 双库 CreateUser/唯一冲突 + api 注册→登录→建 app 闭环测试全绿)
 - [x] APP-M2-02 [P0] 完成审批流程。验收覆盖 pending 用户登录拒绝、管理员审批后可登录、重复审批行为；管理员专属鉴权依赖 APP-M2-03。(579508b；证据：core/auth 登录门 pending/disabled/无行放行 3 例 + store PendingUsers/SetUserStatus 序+唯一冲突 + api 审批闭环（403→队列→放行→200→重复放行 no-op→未知 404）全绿；坑：nil *store.DB 经 typed-nil interface 逃过可用性检查被登录门 nil 解引用 panic（serve.go 须传字面 nil）)
-- [ ] APP-M2-03 [P0] 区分管理员与普通用户 JWT。审批、全局管理接口仅管理员可用，普通用户创建 App 的 owner 取自登录身份，读写按 owner 校验；App token 继续走 scope 鉴权。用管理员和两名普通用户覆盖审批、列表、详情、创建、轮换、吊销、启停。历史与统计接口沿用相同校验。
+- [x] APP-M2-03 [P0] 区分管理员与普通用户 JWT。审批、全局管理接口仅管理员可用，普通用户创建 App 的 owner 取自登录身份，读写按 owner 校验；App token 继续走 scope 鉴权。用管理员和两名普通用户覆盖审批、列表、详情、创建、轮换、吊销、启停。历史与统计接口沿用相同校验。(3de58b3；证据：core/auth Identity 注入（JWT 角色/ API key=admin/ 未启用=nil operator）4 例 + api TestConsoleOwnerIsolation admin×alice×bob 全覆盖（创建强绑身份、他人 app=404 不泄露存在、列表各见各的、轮换/吊销/启停跨 owner 404、审批队列与放行非管理员 403、轮换后出生 key 仍走 scope 认证）+ store ConsoleAppsForOwner/UserIDByUsername 2 例；历史与统计 console 面尚无路由，骨架 consoleAppForCaller+withAdmin 已可复用)
 - [ ] APP-M4-04 [P1，前移至 M2] 最小凭证 UI。支持我的应用列表与创建、凭证摘要、轮换、吊销确认；完整 secret 仅在创建或轮换成功时显示并可复制，历史凭证仅显示摘要。覆盖空状态、两把 key 并存和吊销确认。
 
 ### M3 七天历史与投递排障
