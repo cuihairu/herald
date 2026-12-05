@@ -86,6 +86,65 @@ func TestRuntimeAppsFreshStore(t *testing.T) {
 	}
 }
 
+// APP-M1-08: the one-app feed the runtime mirror reads — the same row view
+// RuntimeApps hands the startup loader, scoped to a single app.
+func TestRuntimeAppByIDMirrorsTheLoaderRow(t *testing.T) {
+	db := tempStore(t)
+	defer func() { _ = db.Close() }()
+	owner := seedUser(t, db)
+
+	created, err := db.CreateAppWithSecret(owner, "Single fixture")
+	if err != nil {
+		t.Fatalf("CreateAppWithSecret: %v", err)
+	}
+	rotated, err := db.CreateAppSecret(created.Info.AppID)
+	if err != nil {
+		t.Fatalf("CreateAppSecret: %v", err)
+	}
+
+	row, err := db.RuntimeAppByID(created.Info.AppID)
+	if err != nil {
+		t.Fatalf("RuntimeAppByID: %v", err)
+	}
+	if row.AppID != created.Info.AppID || row.Disabled {
+		t.Errorf("row head wrong: %s disabled=%v", row.AppID, row.Disabled)
+	}
+	if len(row.Secrets) != 2 {
+		t.Fatalf("expected 2 active secrets, got %d", len(row.Secrets))
+	}
+	hashes := map[string]bool{}
+	for _, s := range row.Secrets {
+		hashes[s.SecretHash] = true
+	}
+	if !hashes[sha256Hex(created.Secret)] || !hashes[sha256Hex(rotated.Secret)] {
+		t.Error("active secrets missing from the row")
+	}
+
+	// Revocation and disable show up on the next read; the revoked hash
+	// never appears again.
+	if err := db.RevokeAppSecret(created.Info.AppID, rotated.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if err := db.DisableApp(created.Info.AppID); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	row, err = db.RuntimeAppByID(created.Info.AppID)
+	if err != nil {
+		t.Fatalf("RuntimeAppByID after writes: %v", err)
+	}
+	if !row.Disabled {
+		t.Error("disabled flag lost")
+	}
+	if len(row.Secrets) != 1 || row.Secrets[0].SecretHash != sha256Hex(created.Secret) {
+		t.Errorf("active set wrong after revoke: %+v", row.Secrets)
+	}
+
+	// Unknown apps are ErrNotFound, the loader's refusal vocabulary.
+	if _, err := db.RuntimeAppByID("her_missingapp000000"); err != ErrNotFound {
+		t.Fatalf("unknown app: expected ErrNotFound, got %v", err)
+	}
+}
+
 func TestDisableAppMarksRow(t *testing.T) {
 	db := tempStore(t)
 	defer func() { _ = db.Close() }()

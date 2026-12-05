@@ -1,163 +1,361 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"path/filepath"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cuihairu/herald/core/apps"
-	"github.com/cuihairu/herald/core/auth"
+	"github.com/cuihairu/herald/core/audience"
+	"github.com/cuihairu/herald/internal/appplatform"
 	"github.com/cuihairu/herald/internal/store"
 )
 
-// APP-M1-08 acceptance (sqlite leg): console credential and state changes
-// fold into the live registry, so the very next App API request sees them
-// — new credentials authenticate, rotation runs both keys in parallel,
-// revocation and disable bite without a restart, and the seed app the
-// registry was built with stays untouched by console churn.
-func TestConsoleMutationLivePropagation(t *testing.T) {
+// APP-M1-08 acceptance, sqlite leg (always runs; the PostgreSQL leg is
+// handler_console_pg_test.go): console credential and app-state changes
+// drive the real §13.1 app face over HTTP. Everything below rides the
+// real mux — console CRUD, the app-token auth middleware, dispatch — and
+// the registry the app face authenticates against is the one the console
+// mirror folds into. The restart leg rebuilds the auth surface exactly
+// like serve does (fresh registry + §2.3 loader pass) and re-checks every
+// settled state.
+
+// legacySeed is the config-seeded app the whole run must not disturb:
+// config seeds stay first-class next to console-created apps (design §2.3).
+var legacySeed = apps.SeedApp{
+	Name:   "legacy-app",
+	Tokens: []apps.SeedToken{{Secret: "legacy-plain-secret", Scopes: []string{"trigger", "query", "config"}}},
+}
+
+// consoleE2EOpts wires the dispatch face for the console e2e legs: alice
+// holds an active email surface plus an alerts subscription, the §6
+// policy grades "alerts" urgent, and the app registry is seeded with the
+// config app. The built registry comes back so the restart leg can run
+// the loader against it. Callers append their Console opt after these.
+func consoleE2EOpts(t *testing.T) (*apps.Registry, []func(*Config)) {
+	t.Helper()
+	relations := audience.NewRegistry()
+	surfaces := audience.NewSurfaceRegistry()
+	if _, err := surfaces.Activate("alice", "email", "alice@example.com", "test"); err != nil {
+		t.Fatalf("activate alice: %v", err)
+	}
+	if err := relations.Subscribe(audience.Relation{
+		AudienceID: "alice", Category: "alerts", Channel: "email",
+		Type: audience.RelationSubscription, Source: "test",
+	}); err != nil {
+		t.Fatalf("subscribe alice: %v", err)
+	}
+	policy, err := audience.NewDeliveryPolicy(map[string]string{"alerts": "urgent"}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("policy: %v", err)
+	}
+	reg, err := apps.NewRegistry([]apps.SeedApp{legacySeed})
+	if err != nil {
+		t.Fatalf("seed registry: %v", err)
+	}
+	return reg, []func(*Config){
+		func(c *Config) {
+			c.Apps = reg
+			c.Delivery = policy
+			c.Filter = audience.NewFilter(relations, surfaces)
+			c.FeedRelations = relations
+			c.FeedSurfaces = surfaces
+		},
+	}
+}
+
+// registerStubEmailProvider gives the dispatch leg a channel to land on.
+func registerStubEmailProvider(t *testing.T, e *testEnv) {
+	t.Helper()
+	if err := e.runtime.RegisterProvider("email", &stubProvider{name: "email", pType: "email"}, true); err != nil {
+		t.Fatalf("register provider: %v", err)
+	}
+}
+
+// newConsoleE2E opens one sqlite store and boots the full env over it.
+func newConsoleE2E(t *testing.T) (*store.DB, *testEnv) {
+	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "herald.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	defer func() { _ = db.Close() }()
-
-	reg, err := apps.NewRegistry([]apps.SeedApp{{
-		Name:   "seed-app",
-		Tokens: []apps.SeedToken{{Secret: "seed-secret", Scopes: []string{"trigger", "query", "config"}}},
-	}})
-	if err != nil {
-		t.Fatalf("seed registry: %v", err)
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SetPasswordHash("admin", "bcrypt-fixture"); err != nil {
+		t.Fatalf("seed admin: %v", err)
 	}
+	_, opts := consoleE2EOpts(t)
+	opts = append(opts, func(c *Config) { c.Console = db })
+	env := newTestEnv(t, opts...)
+	registerStubEmailProvider(t, env)
+	return db, env
+}
 
-	var a *auth.Auth
-	env := newTestEnv(t, func(c *Config) {
-		c.Console = db
-		c.Apps = reg
-		a = auth.New(&auth.Config{
-			Enabled:   true,
-			SecretKey: "live-secret",
-			AdminUser: map[string]string{"admin": "admin-password"},
-		})
-		c.Auth = a
-	})
-	a.SetRegistration(auth.RegistrationOpen, db)
-	a.SetPasswordStore(db)
-	// Mirror the config admin credential into the store exactly like
-	// serve does (APP-M1-07), so the owner resolution resolves "admin".
-	if err := a.SeedAdminPasswordStore(db); err != nil {
-		t.Fatalf("seed admin credential: %v", err)
-	}
+// appKey is the bearer header for one app credential.
+func appKey(secret string) map[string]string {
+	return map[string]string{"Authorization": "Bearer " + secret}
+}
 
-	admin := loginTokenViaEnv(t, env, "admin", "admin-password")
-	dash := map[string]string{"Authorization": "Bearer " + admin}
-	appAuth := func(secret string) map[string]string {
-		return map[string]string{"Authorization": "Bearer " + secret}
-	}
-
-	show := func(app, secret string) (int, map[string]any) {
-		return env.do(t, http.MethodGet, "/api/v1/apps/"+app, "", appAuth(secret))
-	}
-
-	// Baseline: the seed app answers through the same registry face.
-	if code, out := show("seed-app", "seed-secret"); code != http.StatusOK {
-		t.Fatalf("seed app baseline: %d (%v)", code, out)
-	}
-
-	// 1. Create: the birth secret authenticates on the next request.
+// consoleCreate returns the appid and plaintext birth secret.
+func consoleCreate(t *testing.T, env *testEnv, displayName string) (string, string) {
+	t.Helper()
 	code, out := env.do(t, http.MethodPost, "/api/v1/console/apps",
-		`{"display_name":"Live App","owner_username":"admin"}`, dash)
+		fmt.Sprintf(`{"display_name":%q,"owner_username":"admin"}`, displayName), nil)
 	if code != http.StatusOK {
-		t.Fatalf("create: %d (%v)", code, out)
+		t.Fatalf("create app: expected 200, got %d (%v)", code, out)
 	}
-	created := dataOf(t, out)
-	appID := created["info"].(map[string]any)["app_id"].(string)
-	birth := created["secret"].(string)
+	data := dataOf(t, out)
+	appID, _ := data["info"].(map[string]any)["app_id"].(string)
+	secret, _ := data["secret"].(string)
+	if appID == "" || secret == "" {
+		t.Fatalf("create response malformed: %v", data)
+	}
+	return appID, secret
+}
 
-	code, out = show(appID, birth)
-	if code != http.StatusOK {
-		t.Fatalf("birth secret live auth: %d (%v)", code, out)
-	}
-	if scopes, _ := out["data"].(map[string]any)["scopes"].([]any); len(scopes) != 3 {
-		t.Fatalf("birth scopes: %v, want the default three", out["data"])
-	}
+// consoleKeyID derives the secret row id from the plaintext exactly as the
+// store does at mint time ("sec_" + sha256 hex prefix), so a specific key
+// can be named in revoke calls without depending on list ordering.
+func consoleKeyID(plain string) string {
+	sum := sha256.Sum256([]byte(plain))
+	return "sec_" + hex.EncodeToString(sum[:])[:16]
+}
 
-	// 2. Rotation: the replacement key authenticates immediately and the
-	// birth key stays valid until revoked (zero-downtime window).
-	code, out = env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/secrets", "", dash)
-	if code != http.StatusOK {
-		t.Fatalf("rotate: %d (%v)", code, out)
-	}
-	minted := dataOf(t, out)
-	replacement := minted["secret"].(string)
-	if code, _ := show(appID, replacement); code != http.StatusOK {
-		t.Fatalf("replacement secret live auth: %d", code)
-	}
-	if code, _ := show(appID, birth); code != http.StatusOK {
-		t.Fatalf("birth secret dropped before revocation: %d", code)
-	}
+// appShow is the credential probe: GET /api/v1/apps/{app} with one bearer.
+func appShow(t *testing.T, env *testEnv, appID, secret string) int {
+	t.Helper()
+	code, _ := env.do(t, http.MethodGet, "/api/v1/apps/"+appID, "", appKey(secret))
+	return code
+}
 
-	// 3. Revocation: the birth key is refused on the very next request;
-	// the query and delivery faces keep answering for the survivor.
-	birthID := ""
-	code, out = env.do(t, http.MethodGet, "/api/v1/console/apps/"+appID, "", dash)
-	if code != http.StatusOK {
-		t.Fatalf("app detail: %d (%v)", code, out)
+// mustAppShow asserts the probe lands on want.
+func mustAppShow(t *testing.T, env *testEnv, appID, secret string, want int) {
+	t.Helper()
+	if code := appShow(t, env, appID, secret); code != want {
+		t.Fatalf("app face for %q with a %d-char key: got %d, want %d", appID, len(secret), code, want)
 	}
-	for _, s := range dataOf(t, out)["secrets"].([]any) {
-		sec := s.(map[string]any)
-		if sec["status"] == "active" && sec["summary"] == birth[:8] {
-			birthID = sec["id"].(string)
+}
+
+// appDispatchProbeSeq keeps every probe's content distinct so the §11
+// dedup gate never folds one probe into a previous one.
+var appDispatchProbeSeq atomic.Int64
+
+// appDispatch drives the §13.3 trigger face and asserts the dispatch was
+// accepted (one audience kept).
+func appDispatch(t *testing.T, env *testEnv, appID, secret string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"category":"alerts","audiences":["alice"],"title":"m1-08","body":"probe-%d"}`,
+		appDispatchProbeSeq.Add(1))
+	code, out := env.do(t, http.MethodPost, "/api/v1/apps/"+appID+"/dispatch", body, appKey(secret))
+	if code != http.StatusOK {
+		t.Fatalf("dispatch with a %d-char key: expected 200, got %d (%v)", len(secret), code, out)
+	}
+	dispatched, _ := dataOf(t, out)["dispatched"].([]any)
+	if len(dispatched) != 1 {
+		t.Fatalf("dispatch kept %d audiences, want 1 (%v)", len(dispatched), out)
+	}
+}
+
+// activeSecretIDs reads the console detail view for the active key ids.
+func activeSecretIDs(t *testing.T, env *testEnv, appID string) []string {
+	t.Helper()
+	code, out := env.do(t, http.MethodGet, "/api/v1/console/apps/"+appID, "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("detail: expected 200, got %d (%v)", code, out)
+	}
+	raw, _ := dataOf(t, out)["secrets"].([]any)
+	ids := []string{}
+	for _, s := range raw {
+		sm := s.(map[string]any)
+		if sm["status"] == "active" {
+			ids = append(ids, sm["id"].(string))
 		}
 	}
-	if birthID == "" {
-		t.Fatalf("birth secret not found in detail: %v", out)
+	return ids
+}
+
+// seedAppOK asserts the config-seeded app still authenticates.
+func seedAppOK(t *testing.T, env *testEnv) {
+	t.Helper()
+	mustAppShow(t, env, "legacy-app", "legacy-plain-secret", http.StatusOK)
+}
+
+func TestConsoleCredentialChangesReachTheAppFace(t *testing.T) {
+	_, env := newConsoleE2E(t)
+
+	// 1. Creation: the minted key sends and queries immediately — the
+	// very first app-face requests after the create response, no restart.
+	appID, birth := consoleCreate(t, env, "Live App")
+	mustAppShow(t, env, appID, birth, http.StatusOK)
+	code, out := env.do(t, http.MethodPost, "/api/v1/apps/"+appID+"/categories",
+		`{"name":"alerts","default_urgency":"urgent"}`, appKey(birth))
+	if code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("register category with the fresh key: %d (%v)", code, out)
 	}
-	if code, _ := env.do(t, http.MethodDelete,
-		"/api/v1/console/apps/"+appID+"/secrets/"+birthID, "", dash); code != http.StatusOK {
-		t.Fatalf("revoke birth: %d", code)
+	appDispatch(t, env, appID, birth)
+	code, out = env.do(t, http.MethodGet, "/api/v1/apps/"+appID+"/deliveries", "", appKey(birth))
+	if code != http.StatusOK {
+		t.Fatalf("delivery query with the fresh key: %d (%v)", code, out)
 	}
-	if code, _ := show(appID, birth); code != http.StatusUnauthorized {
-		t.Fatalf("revoked birth secret: %d, want 401", code)
+	if _, ok := dataOf(t, out)["total"]; !ok {
+		t.Errorf("delivery query lost its total field: %v", out)
 	}
-	if code, _ := show(appID, replacement); code != http.StatusOK {
-		t.Fatalf("survivor after revocation: %d", code)
+	seedAppOK(t, env)
+
+	// 2. Rotation: the replacement mints while the predecessor keeps
+	// authenticating — both keys dispatch (zero-downtime swap step 1).
+	code, out = env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/secrets", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("rotate: expected 200, got %d (%v)", code, out)
 	}
-	if code, out := env.do(t, http.MethodGet, "/api/v1/apps/"+appID+"/deliveries", "", appAuth(replacement)); code != http.StatusOK {
-		t.Fatalf("delivery query with survivor: %d (%v)", code, out)
+	replacement, _ := dataOf(t, out)["secret"].(string)
+	if replacement == "" || replacement == birth {
+		t.Fatalf("rotation did not mint a new credential: %v", out)
+	}
+	appDispatch(t, env, appID, birth)
+	appDispatch(t, env, appID, replacement)
+
+	// 3. Revocation: the predecessor is refused on the very next request;
+	// the surviving key rides on.
+	if code, _ = env.do(t, http.MethodDelete,
+		"/api/v1/console/apps/"+appID+"/secrets/"+consoleKeyID(birth), "", nil); code != http.StatusOK {
+		t.Fatalf("revoke the birth key: %d", code)
+	}
+	mustAppShow(t, env, appID, birth, http.StatusUnauthorized)
+	mustAppShow(t, env, appID, replacement, http.StatusOK)
+	if ids := activeSecretIDs(t, env, appID); len(ids) != 1 {
+		t.Fatalf("active rows after the revoke: %d, want 1", len(ids))
 	}
 
-	// 4. Disable/enable: the namespace switch bites on the next request.
-	if code, _ := env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/disable", "", dash); code != http.StatusOK {
+	// 4. Disable/enable: the switch bites on the next request.
+	if code, _ = env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/disable", "", nil); code != http.StatusOK {
 		t.Fatalf("disable: %d", code)
 	}
-	if code, _ := show(appID, replacement); code != http.StatusUnauthorized {
-		t.Fatalf("disabled app still authenticates: %d, want 401", code)
-	}
-	if code, _ := env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/enable", "", dash); code != http.StatusOK {
+	mustAppShow(t, env, appID, replacement, http.StatusUnauthorized)
+	if code, _ = env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/enable", "", nil); code != http.StatusOK {
 		t.Fatalf("enable: %d", code)
 	}
-	if code, _ := show(appID, replacement); code != http.StatusOK {
-		t.Fatalf("re-enabled app refuses its credential: %d", code)
+	mustAppShow(t, env, appID, replacement, http.StatusOK)
+
+	// The config seed rode through the whole lifecycle untouched.
+	seedAppOK(t, env)
+}
+
+func TestConsoleConcurrentRotationKeepsTwoActiveKeys(t *testing.T) {
+	_, env := newConsoleE2E(t)
+
+	appID, birth := consoleCreate(t, env, "Racer")
+
+	// Five racing rotations against one active key: the store serializes
+	// the mint transaction (sqlite on its single connection; postgres via
+	// the apps row lock, exercised in the pg leg), so exactly one racer
+	// wins, every loser gets the 409 conflict, and two keys stay active.
+	const racers = 5
+	type result struct {
+		code   int
+		secret string
+	}
+	results := make([]result, racers)
+	var wg sync.WaitGroup
+	for i := range racers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			code, out := env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/secrets", "", nil)
+			// A conflict answer carries no data payload; decode without
+			// the fatal helper — this runs off the test goroutine.
+			data, _ := out["data"].(map[string]any)
+			secret, _ := data["secret"].(string)
+			results[i] = result{code: code, secret: secret}
+		}(i)
+	}
+	wg.Wait()
+
+	winners := 0
+	for i, r := range results {
+		switch r.code {
+		case http.StatusOK:
+			winners++
+		case http.StatusConflict:
+			if r.secret != "" {
+				t.Fatalf("loser %d came back with a secret", i)
+			}
+		default:
+			t.Fatalf("racer %d answered %d, want 200 or 409", i, r.code)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("race outcome: %d winners, want exactly 1", winners)
 	}
 
-	// 5. The trigger face separates credentials from configuration:
-	// an authenticated caller reaches the dispatch pipeline (which then
-	// refuses on missing delivery policy), a wrong secret is a 401.
-	evBody := `{"kind":"build.finished","target":"app-x","severity":"info"}`
-	if code, _ := env.do(t, http.MethodPost, "/api/v1/apps/"+appID+"/events", evBody, appAuth(replacement)); code == http.StatusUnauthorized || code == http.StatusForbidden {
-		t.Fatalf("valid secret refused at auth: %d", code)
+	// Both active keys — the birth key and the winner's — authenticate on
+	// the app face, and the store agrees there are exactly two.
+	mustAppShow(t, env, appID, birth, http.StatusOK)
+	winnerSeen := 0
+	for _, r := range results {
+		if r.code == http.StatusOK {
+			mustAppShow(t, env, appID, r.secret, http.StatusOK)
+			winnerSeen++
+		}
 	}
-	if code, _ := env.do(t, http.MethodPost, "/api/v1/apps/"+appID+"/events", evBody, appAuth("her_sk_wrongwrongwrongwrongwrongwrongwr")); code != http.StatusUnauthorized {
-		t.Fatalf("wrong secret: %d, want 401", code)
+	if winnerSeen != 1 {
+		t.Fatalf("winner probes: %d, want 1", winnerSeen)
+	}
+	if ids := activeSecretIDs(t, env, appID); len(ids) != 2 {
+		t.Fatalf("active rows after the race: %d, want 2", len(ids))
+	}
+	seedAppOK(t, env)
+}
+
+func TestConsoleRestartFoldsTheSameAuthSurface(t *testing.T) {
+	db, env := newConsoleE2E(t)
+
+	// Settle every state the restart must preserve: app A with its birth
+	// key revoked and the replacement in service, app B left disabled.
+	appA, birthA := consoleCreate(t, env, "Restart A")
+	code, out := env.do(t, http.MethodPost, "/api/v1/console/apps/"+appA+"/secrets", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("rotate A: %d (%v)", code, out)
+	}
+	liveA, _ := dataOf(t, out)["secret"].(string)
+	if code, _ = env.do(t, http.MethodDelete,
+		"/api/v1/console/apps/"+appA+"/secrets/"+consoleKeyID(birthA), "", nil); code != http.StatusOK {
+		t.Fatalf("revoke A: %d", code)
+	}
+	appB, birthB := consoleCreate(t, env, "Restart B")
+	if code, _ = env.do(t, http.MethodPost, "/api/v1/console/apps/"+appB+"/disable", "", nil); code != http.StatusOK {
+		t.Fatalf("disable B: %d", code)
 	}
 
-	// 6. Seed compatibility: console churn never touched the config seed.
-	if code, out := show("seed-app", "seed-secret"); code != http.StatusOK {
-		t.Fatalf("seed app after console churn: %d (%v)", code, out)
+	// Restart: a fresh registry through the §2.3 loader — exactly what
+	// heraldd serve does at boot — over the same store, then a fresh HTTP
+	// surface.
+	reg2, restartOpts := consoleE2EOpts(t)
+	if _, err := appplatform.Load(reg2, db); err != nil {
+		t.Fatalf("restart loader pass: %v", err)
 	}
-	if !reg.Exists("seed-app") || !strings.Contains(reg.Names()[0], "seed-app") && !strings.Contains(reg.Names()[1], "seed-app") {
-		t.Fatalf("registry names: %v", reg.Names())
+	restartOpts = append(restartOpts, func(c *Config) { c.Console = db })
+	env2 := newTestEnv(t, restartOpts...)
+	registerStubEmailProvider(t, env2)
+
+	mustAppShow(t, env2, appA, birthA, http.StatusUnauthorized) // revoked stays revoked
+	mustAppShow(t, env2, appA, liveA, http.StatusOK)
+	mustAppShow(t, env2, appB, birthB, http.StatusUnauthorized) // disabled stays shut
+	seedAppOK(t, env2)
+
+	// The surviving key keeps full trigger power after the restart. The
+	// namespace's category registrations are registry-runtime state (the
+	// loader carries credentials only, by design §2.3), so the category is
+	// re-confirmed through the config face first — the same call an
+	// integrator makes after a real restart.
+	code, out = env2.do(t, http.MethodPost, "/api/v1/apps/"+appA+"/categories",
+		`{"name":"alerts","default_urgency":"urgent"}`, appKey(liveA))
+	if code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("re-register category after restart: %d (%v)", code, out)
 	}
+	appDispatch(t, env2, appA, liveA)
 }

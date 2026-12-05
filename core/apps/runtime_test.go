@@ -176,6 +176,119 @@ func TestDisableAppStopsAuthenticationOnly(t *testing.T) {
 	if err := r.DisableApp("her_missing"); !errors.Is(err, ErrUnknownApp) {
 		t.Errorf("unknown app: expected ErrUnknownApp, got %v", err)
 	}
+	// EnableApp returns the namespace to the auth path (APP-M1-08: the
+	// mirror half of the console enable face); unknown apps refuse.
+	if err := r.EnableApp("seeded"); err != nil {
+		t.Fatalf("EnableApp: %v", err)
+	}
+	if _, ok := r.Authenticate("seeded", "seed-secret"); !ok {
+		t.Error("re-enabled app refuses to authenticate")
+	}
+	if err := r.EnableApp("her_missing"); !errors.Is(err, ErrUnknownApp) {
+		t.Errorf("EnableApp unknown app: expected ErrUnknownApp, got %v", err)
+	}
+}
+
+// APP-M1-08: SyncTokens aligns a namespace's credentials with the store's
+// active set — rotated keys join, revoked ones drop, and everything the
+// app config API hung on the namespace survives the swap.
+func TestSyncTokensAlignsToActiveSet(t *testing.T) {
+	r, err := NewRegistry(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AddApp(RuntimeApp{Name: "her_x"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	old1 := hashOf("her_sk_oldone000000000000000000000000000000")
+	old2 := hashOf("her_sk_oldtwo000000000000000000000000000000")
+	if err := r.AddToken("her_x", HashToken{SecretHash: old1, Scopes: scopesFor(t, "trigger")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AddToken("her_x", HashToken{SecretHash: old2, Scopes: scopesFor(t, "query")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterCategory("her_x", "alerts", "urgent"); err != nil {
+		t.Fatalf("RegisterCategory: %v", err)
+	}
+
+	fresh := hashOf("her_sk_fresh0000000000000000000000000000000")
+	// Active set after the store's rotate+revoke: old1 revoked, fresh minted.
+	if err := r.SyncTokens("her_x", []HashToken{
+		{SecretHash: old2, Scopes: scopesFor(t, "trigger", "query", "config")},
+		{SecretHash: fresh, Scopes: scopesFor(t, "trigger", "query", "config")},
+	}); err != nil {
+		t.Fatalf("SyncTokens: %v", err)
+	}
+	if _, ok := r.Authenticate("her_x", "her_sk_oldone000000000000000000000000000000"); ok {
+		t.Error("revoked key still authenticates after SyncTokens")
+	}
+	for _, plain := range []string{"her_sk_oldtwo000000000000000000000000000000", "her_sk_fresh0000000000000000000000000000000"} {
+		if _, ok := r.Authenticate("her_x", plain); !ok {
+			t.Errorf("surviving key %q lost authentication", plain[:16])
+		}
+	}
+	if _, ok := r.CategoryUrgency("her_x", "alerts"); !ok {
+		t.Error("category lost in the token swap")
+	}
+
+	// The reuse guard still applies to hashes joining from outside.
+	if err := r.AddApp(RuntimeApp{Name: "her_y"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SyncTokens("her_y", []HashToken{{SecretHash: fresh, Scopes: scopesFor(t, "trigger")}}); !errors.Is(err, ErrTokenReuse) {
+		t.Errorf("foreign hash adopted: expected ErrTokenReuse, got %v", err)
+	}
+	// Unknown namespace refuses; nil list empties the tokens.
+	if err := r.SyncTokens("her_missing", nil); !errors.Is(err, ErrUnknownApp) {
+		t.Errorf("unknown app: expected ErrUnknownApp, got %v", err)
+	}
+	if err := r.SyncTokens("her_y", nil); err != nil {
+		t.Fatalf("SyncTokens nil: %v", err)
+	}
+	if _, ok := r.Authenticate("her_y", "anything"); ok {
+		t.Error("emptied namespace still authenticates")
+	}
+	if err := r.SyncTokens("her_y", []HashToken{{SecretHash: "", Scopes: scopesFor(t, "trigger")}}); err == nil {
+		t.Error("empty hash accepted")
+	}
+}
+
+// APP-M1-08: StoreBacked separates store-minted namespaces from config
+// seeds, so the mirror never drives a seed's runtime face on a §2.3 name
+// collision.
+func TestStoreBackedDistinguishesSeedsFromMints(t *testing.T) {
+	r, err := NewRegistry([]SeedApp{{
+		Name:   "seeded",
+		Tokens: []SeedToken{{Secret: "seed-secret", Scopes: []string{"trigger"}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.StoreBacked("seeded") {
+		t.Error("config seed reported as store-backed")
+	}
+	if r.StoreBacked("her_missing") {
+		t.Error("unknown namespace reported as store-backed")
+	}
+	plain := "her_sk_minted000000000000000000000000000000000"
+	if err := r.AddApp(RuntimeApp{Name: "her_minted"}, []HashToken{
+		{SecretHash: hashOf(plain), Scopes: scopesFor(t, "trigger")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.StoreBacked("her_minted") {
+		t.Error("hash-backed namespace not reported as store-backed")
+	}
+	// A token-less namespace is store-shaped: seeds always carry at least
+	// one plaintext token, so an empty namespace can only be a loaded
+	// store app whose every secret was revoked.
+	if err := r.AddApp(RuntimeApp{Name: "her_empty"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !r.StoreBacked("her_empty") {
+		t.Error("token-less namespace not reported as store-backed")
+	}
 }
 
 // TestRuntimeConcurrentReadWrite hammers readers against every mutation
