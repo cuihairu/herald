@@ -26,6 +26,9 @@ func TestCreateAPIKeySecondEntropyFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The handle must be released before TempDir cleanup: on Windows an
+	// open sqlite file blocks the RemoveAll.
+	t.Cleanup(func() { _ = db.Close() })
 	if _, err := db.CreateAPIKey("dashboard"); err == nil {
 		t.Fatal("expected an error when the second entropy draw fails, got nil")
 	}

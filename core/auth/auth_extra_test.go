@@ -294,6 +294,9 @@ func TestLoginRateLimiterTrialExpires(t *testing.T) {
 		t.Fatal("second attempt must be denied")
 	}
 	// Reclaim the trial key and verify a later legitimate login works.
+	// The tick gap keeps the eviction deterministic on coarse clocks
+	// (Windows can resolve consecutive time.Now() calls to one instant).
+	time.Sleep(2 * time.Millisecond)
 	limiter.evictTrialIdleLocked(time.Nanosecond)
 	if !limiter.allow(key) {
 		t.Fatal("trial attempt must be granted again after the trial entry expires")
@@ -310,6 +313,10 @@ func TestLoginRateLimiterEvictIdleFloorOne(t *testing.T) {
 	limiter.keys["b"] = newTokenBucketForTest(1, 1)
 	limiter.lastSeen["b"] = now.Add(-1 * time.Hour)
 
+	// The tick gap keeps the cutoff strictly later than the seeded
+	// timestamps on coarse clocks (Windows can resolve consecutive
+	// time.Now() calls to one instant).
+	time.Sleep(2 * time.Millisecond)
 	limiter.evictIdleLocked(time.Hour)
 	if len(limiter.keys) != 0 {
 		t.Fatalf("keys after evict = %d, want 0 (both idle past ttl)", len(limiter.keys))

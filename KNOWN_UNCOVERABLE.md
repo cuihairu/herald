@@ -26,6 +26,14 @@
 
 - `github.com/cuihairu/herald/api/handler_sources.go:237` — `HandleSubscriptions` POST 臂里 `Toggle` 之后转 422 的守卫。到达条件：`checkSourceFields` 放行后注册表仍拒绝——但两者校验完全同口径（受众 id 模式、品类/渠道 1-64 字符，`validateRelation` 之外无其他约束），动作方来源是常量 `preference_center`，且开启路径走 `Subscribe`（强制可退订策略位，不存在 must-deliver 拒绝）。两层校验互为镜像时恒不可达的契约守卫；若日后注册表新增校验维度，此处应随之变为可达并补 422 实测。
 
+## api/handler_console.go
+
+- `github.com/cuihairu/herald/api/handler_console.go:239` — `HandleConsoleAppSecrets` 里 `RotateAppSecret` 之后 `ErrNotFound` 转 404 的守卫。到达条件：`consoleAppForCaller` 刚以同一 appID 装载命中，紧接着的 mint 事务内 `SELECT 1 FROM apps` 却查无此行——即一次并发删除恰好落在同一请求的装载与 mint 之间（pg 部署的 APP-M1-08 并发窗口）。单线程 handler 内两次读无让渡点，确定性构造不可行；窗口语义由真实并发验收（`TestConsoleConcurrentRotationKeepsTwoActiveKeys`）覆盖。行号 2026-12-05 随 CI 100% 覆盖门批次照 go1.26.6 profile 登记（239.40,242.4）。
+
+- `github.com/cuihairu/herald/api/handler_console.go:303` — `HandleConsoleAppStatus` 里 `DisableApp`/`EnableApp` 之后 `ErrNotFound` 转 404 的守卫。同型：前置装载刚命中同一 appID，紧随的 `UPDATE apps` 却 0 行命中——请求中并发删除的调度窗口；行在时 sqlite 的 `changes()` 不为 0，单线程下确定性不可构造。存储故障（锁/连接）走的是同函数紧邻的 500 臂，已由 `TestConsoleWriteContentionSurfacesAs500` 实测。行号 2026-12-05 登记（303.40,306.4）。
+
+- `github.com/cuihairu/herald/api/handler_console.go:314` — 状态翻转提交后 `AppByAppID` 重读转 500 的守卫。到达条件：写入与重读之间同一行变得不可读——跨进程的并发损坏/删除（调度窗口），或存储整体失效（那会先让前置装载与写入失败，走不到这里）。行级损坏会在前置装载处先失败（同一查询同一行，确定性同结果），故本分支需两次访问之间状态变化，确定性构造不可行。行号 2026-12-05 登记（314.16,317.3）。
+
 ## cmd/heraldd/main.go
 
 - `github.com/cuihairu/herald/cmd/heraldd/main.go:41` — `if code := run(os.Args); code != 0` 的失败分支块（`os.Exit(code)`）。`os.Exit` 跳过 GOCOVERDIR 转储，任何以 exit 结尾的路径都无法留下覆盖数据。错误退出码语义已由 `run()`/`serveCmd` 返回码的单测覆盖（main 只是转发该返回码）。行号 2026-10-08 随文档一致性审计批次核对（原 49，main() 定义随批次 10-11 的 import 与注释增长整体下移到 :59，块起始行 60），2026-11-05 随凭据存储启动接线批（faa2891 的 import 与构造块）再下移 2 行（现 62），2026-11-09 随 LAY-001 拆分（serveCmd 装配子步骤抽入 serve.go + import 剪枝）main() 整体上移，自 main.go:62 迁至 :41；块起始行照 go1.26.6 profile 重抄（41.37,43.3）。
@@ -34,9 +42,13 @@
 
 ## cmd/heraldd/serve.go
 
-- `github.com/cuihairu/herald/cmd/heraldd/serve.go:443` — §13.1 集成者命名空间注册表构建失败分支（`apps.NewRegistry` 报错即拒起）。到达条件：某个 apps 种子通过了 `config.Validate` 却在 `NewRegistry` 失败——不可能：Validate 内部调用的就是同一个构造器（config.go 的校验循环把同一批种子原样喂给 `apps.NewRegistry`），种子在 Validate 阶段就会被同一条校验拒掉（`main_cover_test.go` 错误表 `app scope invalid` 已实测拒起点在 Load）；到达本分支需要同一构造器对同一输入先过后拒。两次喂入仅顺序不同（Validate 按 map 迭代、装配按 sort 后列表），而构造器的全部约束都是逐 app 或全局集合性的，与顺序无关。行号 2026-11-09 随 LAY-001 拆分（serveCmd 装配子步骤抽入 serve.go）自 main.go:460 迁入本文件；块起始行照 go1.26.6 profile 重抄（443.16,446.3）。
+- `github.com/cuihairu/herald/cmd/heraldd/serve.go:480` — §13.1 集成者命名空间注册表构建失败分支（`apps.NewRegistry` 报错即拒起）。到达条件：某个 apps 种子通过了 `config.Validate` 却在 `NewRegistry` 失败——不可能：Validate 内部调用的就是同一个构造器（config.go 的校验循环把同一批种子原样喂给 `apps.NewRegistry`），种子在 Validate 阶段就会被同一条校验拒掉（`main_cover_test.go` 错误表 `app scope invalid` 已实测拒起点在 Load）；到达本分支需要同一构造器对同一输入先过后拒。两次喂入仅顺序不同（Validate 按 map 迭代、装配按 sort 后列表），而构造器的全部约束都是逐 app 或全局集合性的，与顺序无关。行号 2026-11-09 随 LAY-001 拆分（serveCmd 装配子步骤抽入 serve.go）自 main.go:460 迁入本文件（443.16,446.3）；2026-12-05 随 M1-07/09/10 批次（store 接线、public_base_url、app_rate_limit 装配）装配体整体下移，照 go1.26.6 profile 重抄至 :480（480.16,483.3）。
 
-- `github.com/cuihairu/herald/cmd/heraldd/serve.go:496` — 来源对账探测件构建失败分支（§8，`NewProbe` 报错即拒起）。到达条件：某个 telegram/wechatmp provider 通过了工厂创建、其探测件却构建失败——不可能：探测件对 provider config 的要求是工厂要求的严格子集（telegram 探测件要 `token` ⊂ 工厂的 `token`+`chat_id`；wechatmp 探测件要 `app_id`+`app_secret` ⊂ 工厂的 `app_id`+`app_secret`+`template_id`），而扫描循环只在工厂全部成功之后运行。探测件配置残缺的拒起在 provider 创建阶段先行发生（`main_cover_test.go` 错误表已实测）。行号 2026-11-09 随 LAY-001 拆分（serveCmd 装配子步骤抽入 serve.go）自 main.go:513 迁入本文件；块起始行照 go1.26.6 profile 重抄（496.18,499.5）。
+- `github.com/cuihairu/herald/cmd/heraldd/serve.go:564` — 来源对账探测件构建失败分支（§8，`NewProbe` 报错即拒起）。到达条件：某个 telegram/wechatmp provider 通过了工厂创建、其探测件却构建失败——不可能：探测件对 provider config 的要求是工厂要求的严格子集（telegram 探测件要 `token` ⊂ 工厂的 `token`+`chat_id`；wechatmp 探测件要 `app_id`+`app_secret` ⊂ 工厂的 `app_id`+`app_secret`+`template_id`），而扫描循环只在工厂全部成功之后运行。探测件配置残缺的拒起在 provider 创建阶段先行发生（`main_cover_test.go` 错误表已实测）。行号 2026-11-09 随 LAY-001 拆分（serveCmd 装配子步骤抽入 serve.go）自 main.go:513 迁入本文件（496.18,499.5）；2026-12-05 随 M1-07/09/10 批次装配体整体下移，照 go1.26.6 profile 重抄至 :564（564.18,567.5）。
+
+## core/auth/auth_register.go
+
+- `github.com/cuihairu/herald/core/auth/auth_register.go:132` — `user.HashPassword` 失败转 400 的守卫。到达条件：密码先通过 handler 的 8-72 字节校验、再被 bcrypt 拒绝——`bcrypt.GenerateFromPassword` 的唯一错误路径是 >72 字节（`ErrPasswordTooLong`），与 handler 的上界完全同口径（恰 72 字节两侧都放行）。两层互为镜像时恒不可达的契约守卫；若日后 bcrypt 成本或上限变化，此处应随之复核并补实测。行号 2026-12-05 随 CI 100% 覆盖门批次照 go1.26.6 profile 登记（132.16,135.3）。
 
 ## core/limiter/limiter.go
 
@@ -83,3 +95,7 @@
 ## worker-sdk/go/example/main.go
 
 - `github.com/cuihairu/herald/worker-sdk/go/example/main.go:35` — `if err := run(ctx, demoConfig()); err != nil` 失败分支块（`fmt.Printf` + `os.Exit(1)`），同上：exit 路径跳过 GOCOVERDIR 转储。失败语义已由 `run()` 层的 `TestRunFailsFastWhenCoreUnreachable` 覆盖。
+
+## tools/apisixgen/main.go
+
+- `github.com/cuihairu/herald/tools/apisixgen/main.go:20` — `if err := run(...); err != nil` 失败分支块（`fmt.Fprintln` + `os.Exit(1)`），同上：exit 路径跳过 GOCOVERDIR 转储。失败语义已由 `run()` 层的 `TestRunRefusesBrokenInputs` 逐臂实测；main 只是转发该错误退出码。行号 2026-12-05 随 CI 100% 覆盖门批次照 go1.26.6 profile 登记（20.63,23.3）。

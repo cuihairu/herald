@@ -25,7 +25,7 @@ func mustCreateApp(t *testing.T, db *DB) (string, string) {
 
 func TestCreateAppSecretAddsSecondActiveKey(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	appID, firstSecret := mustCreateApp(t, db)
 
 	second, err := db.CreateAppSecret(appID)
@@ -65,7 +65,7 @@ func TestCreateAppSecretAddsSecondActiveKey(t *testing.T) {
 
 func TestRotateKeepsOldKeyAuthenticated(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	appID, firstSecret := mustCreateApp(t, db)
 
 	// The birth key holds slot 1, so rotate mints the replacement into
@@ -97,7 +97,7 @@ func TestRotateKeepsOldKeyAuthenticated(t *testing.T) {
 
 func TestCreateAppSecretEnforcesTwoActiveLimit(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	appID, _ := mustCreateApp(t, db)
 
 	if _, err := db.CreateAppSecret(appID); err != nil {
@@ -121,7 +121,7 @@ func TestCreateAppSecretEnforcesTwoActiveLimit(t *testing.T) {
 
 func TestRevokeTakesEffectImmediately(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	appID, firstSecret := mustCreateApp(t, db)
 
 	// Rotate mints the replacement while the birth key stays valid, then
@@ -180,7 +180,7 @@ func TestRevokeTakesEffectImmediately(t *testing.T) {
 
 func TestRevokeUnknownOrTwiceReturnsNotFound(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	appID, _ := mustCreateApp(t, db)
 
 	if err := db.RevokeAppSecret(appID, "sec_missing"); !errors.Is(err, ErrNotFound) {
@@ -200,7 +200,7 @@ func TestRevokeUnknownOrTwiceReturnsNotFound(t *testing.T) {
 
 func TestVerifyAppSecretUnknownInputs(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	appID, _ := mustCreateApp(t, db)
 
 	// Uniform negative answers: unknown app, wrong secret, and cross-app
@@ -223,7 +223,7 @@ func TestVerifyAppSecretUnknownInputs(t *testing.T) {
 
 func TestCreateAppSecretUnknownAppReturnsNotFound(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// The sqlite fallback does not enforce the FK, so the mint path must
 	// check app existence itself.
@@ -234,7 +234,7 @@ func TestCreateAppSecretUnknownAppReturnsNotFound(t *testing.T) {
 
 func TestVerifyTouchesLastUsedAt(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	appID, _ := mustCreateApp(t, db)
 
 	first, err := db.CreateAppSecret(appID)

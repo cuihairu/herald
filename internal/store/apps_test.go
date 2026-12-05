@@ -116,7 +116,7 @@ func TestGenerateAppIDEntropyFailure(t *testing.T) {
 
 func TestCreateAppWithSecretStoresHashOnly(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	owner := seedUser(t, db)
 
 	created, err := db.CreateAppWithSecret(owner, "Fixture app")
@@ -218,7 +218,7 @@ func TestCreateAppWithSecretStoresHashOnly(t *testing.T) {
 
 func TestCreateAppWithSecretInputValidation(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	seedUser(t, db)
 
 	if _, err := db.CreateAppWithSecret("", "Fixture"); err == nil {
@@ -234,7 +234,7 @@ func TestCreateAppWithSecretInputValidation(t *testing.T) {
 // exists, so the insert must collide and the second, real draw must win.
 func TestCreateAppWithSecretRetriesOnAppIDCollision(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	owner := seedUser(t, db)
 
 	taken := appIDPrefix + strings.Repeat("8", appIDBodyLen)

@@ -1,0 +1,357 @@
+package api
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/cuihairu/herald/core/apps"
+	"github.com/cuihairu/herald/core/auth"
+	"github.com/cuihairu/herald/internal/appplatform"
+	"github.com/cuihairu/herald/internal/store"
+)
+
+// Failure-face coverage for the console CRUD handlers: method guards, the
+// 503/closed-store arms, storage-fault propagation as 500 (via a genuinely
+// closed store and via a held sqlite write lock), and the mirror failure
+// that must degrade to a log line, never a 5xx after a committed write.
+
+// openConsoleFixture boots a console handler over one sqlite store and
+// hands back the db file path for the raw-handles probes below.
+func openConsoleFixture(t *testing.T) (*Handler, *store.DB, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "herald.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	h := NewHandler(nil, nil, nil)
+	h.SetConsoleStore(db)
+	return h, db, dbPath
+}
+
+// consoleRequestAs is consoleRequest with an authenticated identity riding
+// the context, exactly what the auth middleware injects in production.
+func consoleRequestAs(t *testing.T, h *Handler, id *auth.Identity, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if id != nil {
+		req = req.WithContext(auth.WithIdentity(req.Context(), id))
+	}
+	// Direct handler calls bypass the ServeMux, so the {id}/{sid}/{username}
+	// path values the real route patterns would inject are set by hand here.
+	if rest := strings.TrimPrefix(path, "/api/v1/console/apps/"); rest != path && rest != "" {
+		segs := strings.Split(rest, "/")
+		req.SetPathValue("id", segs[0])
+		if len(segs) >= 3 && segs[1] == "secrets" {
+			req.SetPathValue("sid", segs[2])
+		}
+	}
+	if rest := strings.TrimPrefix(path, "/api/v1/console/users/"); rest != path && rest != "" {
+		req.SetPathValue("username", strings.TrimSuffix(rest, "/approve"))
+	}
+	w := httptest.NewRecorder()
+	switch {
+	case path == "/api/v1/console/apps":
+		h.HandleConsoleApps(w, req)
+	case strings.HasPrefix(path, "/api/v1/console/users"):
+		if strings.HasSuffix(path, "/approve") {
+			h.HandleConsoleUserApprove(w, req)
+		} else {
+			h.HandleConsoleUsers(w, req)
+		}
+	case strings.HasSuffix(path, "/disable") || strings.HasSuffix(path, "/enable"):
+		h.HandleConsoleAppStatus(w, req)
+	case strings.HasSuffix(path, "/secrets"):
+		h.HandleConsoleAppSecrets(w, req)
+	case strings.Contains(path, "/secrets/"):
+		h.HandleConsoleAppSecretByID(w, req)
+	default:
+		h.HandleConsoleAppByID(w, req)
+	}
+	return w
+}
+
+var consoleAdminID = &auth.Identity{UserID: "usr_admin", Username: "admin", Role: auth.RoleAdmin}
+
+// consoleCreateApp drives one successful create as the admin and returns
+// the appid.
+func consoleCreateApp(t *testing.T, h *Handler, displayName string) string {
+	t.Helper()
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/apps",
+		`{"display_name":"`+displayName+`","owner_username":"admin"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("setup create %q: %d (%s)", displayName, w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	return dataOf(t, out)["info"].(map[string]any)["app_id"].(string)
+}
+
+// consoleKeyIDFromDetail lists the first active secret id through the
+// console detail face.
+func consoleKeyIDFromDetail(t *testing.T, h *Handler, appID string) string {
+	t.Helper()
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps/"+appID, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("detail: %d (%s)", w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode detail response: %v", err)
+	}
+	raw, _ := dataOf(t, out)["secrets"].([]any)
+	for _, s := range raw {
+		sm := s.(map[string]any)
+		if sm["status"] == "active" {
+			return sm["id"].(string)
+		}
+	}
+	t.Fatal("no active secret in the detail view")
+	return ""
+}
+
+func TestConsoleListWithoutStoreOwnsNothing(t *testing.T) {
+	// The collection handler 503s without a store, but the list face is
+	// also reachable with a nil store through the owner-scoping helper: a
+	// caller that cannot be anchored to a users row owns nothing.
+	h := NewHandler(nil, nil, nil)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/console/apps", nil)
+	h.consoleListApps(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list without store: expected an empty 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"count":0`) {
+		t.Fatalf("unanchored caller must own nothing: %s", w.Body.String())
+	}
+}
+
+func TestConsoleCallerUnknownUserDenied(t *testing.T) {
+	h, _, _ := openConsoleFixture(t)
+	seedConsoleAdmin(t, h.consoleDB, "admin")
+	appID := consoleCreateApp(t, h, "Ghosted")
+	// A regular identity whose username has no users row: the app exists,
+	// but the caller has no owner anchor, so the detail face answers the
+	// same 404 an unknown app id gets — foreign ids disclose nothing.
+	w := consoleRequestAs(t, h, &auth.Identity{Username: "ghost@example.test"}, http.MethodGet,
+		"/api/v1/console/apps/"+appID, "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unanchored caller detail: expected 404, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestConsoleMethodNotAllowedArms(t *testing.T) {
+	h, _, _ := openConsoleFixture(t)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPut, "/api/v1/console/apps"},
+		{http.MethodPost, "/api/v1/console/apps/her_app0000000000"},
+		{http.MethodGet, "/api/v1/console/apps/her_app0000000000/secrets"},
+		{http.MethodPost, "/api/v1/console/apps/her_app0000000000/secrets/sec_1"},
+		{http.MethodDelete, "/api/v1/console/apps/her_app0000000000/disable"},
+	} {
+		if w := consoleRequestAs(t, h, consoleAdminID, tc.method, tc.path, ""); w.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: expected 405, got %d", tc.method, tc.path, w.Code)
+		}
+	}
+}
+
+func TestConsoleUserFacesWithoutStoreAre503(t *testing.T) {
+	h := NewHandler(nil, nil, nil)
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/users", ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("users without store: expected 503, got %d", w.Code)
+	}
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/users/alice/approve", ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("approve without store: expected 503, got %d", w.Code)
+	}
+}
+
+func TestConsoleApproveRequiresUsername(t *testing.T) {
+	h, _, _ := openConsoleFixture(t)
+	// A route miss (no path value): the empty username is a 400, not a
+	// silent no-op against an empty key.
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/users//approve", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty username: expected 400, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestConsoleClosedStoreFailuresAre500(t *testing.T) {
+	h, db, _ := openConsoleFixture(t)
+	seedConsoleAdmin(t, db, "admin")
+	if err := db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	// The approval queue has no existence pre-check: the closed store
+	// fails the pending read outright.
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/users", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("pending users on a closed store: expected 500, got %d", w.Code)
+	}
+	// Same for approval: username present, store dead.
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/users/alice/approve", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("approve on a closed store: expected 500, got %d", w.Code)
+	}
+	// An admin caller anchors without touching the store, so the list
+	// read itself is what fails.
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("list on a closed store: expected 500, got %d", w.Code)
+	}
+	// Owner resolution rides a dead store: the generic ensure failure is
+	// a 500, distinct from the unknown-owner 422.
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/apps", `{"display_name":"Ops","owner_username":"admin"}`)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("create on a closed store: expected 500, got %d (%s)", w.Code, w.Body.String())
+	}
+	// Detail on a closed store: the load failure is not a 404 (which is
+	// reserved for a definitive unknown id).
+	w = consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps/her_app0000000000", "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("detail on a closed store: expected 500, got %d", w.Code)
+	}
+}
+
+// holdSQLiteWrite opens a second, raw sqlite handle on the store's file and
+// takes the write lock. WAL keeps readers (the handler's pre-checks)
+// unimpeded while the store's own writes block on its busy timeout and
+// surface as generic storage faults — the deterministic way to reach the
+// 500 arms behind a successful in-request existence check.
+func holdSQLiteWrite(t *testing.T, path string) func() {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := raw.Exec("PRAGMA busy_timeout = 200"); err != nil {
+		t.Fatalf("pragma on raw handle: %v", err)
+	}
+	if _, err := raw.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("begin immediate: %v", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO apps (app_id, owner_user_id, display_name, created_at)
+		VALUES ('her_lockholder0000', 'usr_admin', 'lock', 1700000000)`); err != nil {
+		_, _ = raw.Exec("ROLLBACK")
+		_ = raw.Close()
+		t.Fatalf("take write lock: %v", err)
+	}
+	return func() {
+		_, _ = raw.Exec("ROLLBACK")
+		_ = raw.Close()
+	}
+}
+
+func TestConsoleWriteContentionSurfacesAs500(t *testing.T) {
+	h, _, dbPath := openConsoleFixture(t)
+	seedConsoleAdmin(t, h.consoleDB, "admin")
+
+	// Settle the state before the lock: one app with its birth key, and
+	// the admin's users row so creates skip the ensure insert.
+	appID := consoleCreateApp(t, h, "Holder")
+	secretID := consoleKeyIDFromDetail(t, h, appID)
+
+	release := holdSQLiteWrite(t, dbPath)
+	defer release()
+
+	// Each write now blocks on the store's busy timeout and reports the
+	// generic storage fault: rotate, revoke, disable and a second create.
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/apps/"+appID+"/secrets", "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("rotate under contention: expected 500, got %d (%s)", w.Code, w.Body.String())
+	}
+	w = consoleRequestAs(t, h, consoleAdminID, http.MethodDelete, "/api/v1/console/apps/"+appID+"/secrets/"+secretID, "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("revoke under contention: expected 500, got %d", w.Code)
+	}
+	w = consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/apps/"+appID+"/disable", "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("disable under contention: expected 500, got %d", w.Code)
+	}
+	w = consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/apps", `{"display_name":"Blocked","owner_username":"admin"}`)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("create under contention: expected 500, got %d", w.Code)
+	}
+}
+
+func TestConsoleDetailOnCorruptScopesIs500(t *testing.T) {
+	h, _, dbPath := openConsoleFixture(t)
+	seedConsoleAdmin(t, h.consoleDB, "admin")
+	appID := consoleCreateApp(t, h, "Corrupt")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`UPDATE app_secrets SET scopes = '{not-json' WHERE app_id = ?`, appID); err != nil {
+		t.Fatalf("corrupt scopes: %v", err)
+	}
+
+	// The masked list face must refuse a row it cannot decode, not serve a
+	// credential list with dropped scopes.
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps/"+appID, ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("detail with corrupt scopes: expected 500, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestConsoleStatusReloadFailureIs500(t *testing.T) {
+	h, _, dbPath := openConsoleFixture(t)
+	seedConsoleAdmin(t, h.consoleDB, "admin")
+	appID := consoleCreateApp(t, h, "Reload")
+
+	// sqlite type affinity keeps a non-numeric string in the INTEGER
+	// column; the status flip itself only writes `status`, so it succeeds
+	// and the reload's timestamp scan is what fails.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`UPDATE apps SET created_at = 'not-a-number' WHERE app_id = ?`, appID); err != nil {
+		t.Fatalf("corrupt created_at: %v", err)
+	}
+
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/apps/"+appID+"/disable", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("status flip with unreadable row: expected 500, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestConsoleMirrorSyncFailureKeepsTheWrite(t *testing.T) {
+	h, db, _ := openConsoleFixture(t)
+	seedConsoleAdmin(t, db, "admin")
+	reg, err := apps.NewRegistry(nil)
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	// A mirror without its store cannot fold anything; the handler must
+	// still answer 200 — the store write is the contract, the mirror is
+	// self-healing on the next restart.
+	h.SetAppPlatform(appplatform.NewMirror(reg, nil))
+
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodPost, "/api/v1/console/apps", `{"display_name":"Unmirrored","owner_username":"admin"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("create with a broken mirror: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	appID := dataOf(t, decodeOf(t, w))["info"].(map[string]any)["app_id"].(string)
+	if _, err := db.AppByAppID(appID); err != nil {
+		t.Fatalf("store write lost under a broken mirror: %v", err)
+	}
+}
+
+// decodeOf decodes one recorder body into the response envelope map.
+func decodeOf(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	out := map[string]any{}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode response %q: %v", w.Body.String(), err)
+	}
+	return out
+}
