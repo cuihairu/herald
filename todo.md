@@ -71,7 +71,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 
 ### M4 统计与失败钻取
 
-- [ ] APP-M4-01 [P1] 按 M3 口径实现 SQL 聚合，返回总量、按状态／渠道／级别分组、时间序列和成功率。验证 PG 与 SQLite 对固定时间窗的结果一致，并覆盖零样本、尚未收齐对比窗口和跨时区边界。完整 7 天环比留待聚合桶能覆盖两个完整窗口时安排。
+- [x] APP-M4-01 [P1] 按 M3 口径实现 SQL 聚合，返回总量、按状态／渠道／级别分组、时间序列和成功率。验证 PG 与 SQLite 对固定时间窗的结果一致，并覆盖零样本、尚未收齐对比窗口和跨时区边界。完整 7 天环比留待聚合桶能覆盖两个完整窗口时安排。（`6a1b9c2`；证据：internal/store/stats.go——AppDeliveryStats 四 GROUP BY 全 SQL 聚合（§4.2 不做 Go 侧全表扫），口径锚点 history-stats-semantics.md（M3-00）：桶按 created_at 切（§3 事发时刻非终态时刻）、半开窗 [since, until)、空桶补零不丢（§4 空桶是数据不是错误）、ts=桶起点 unix 秒、success_rate=delivered/(delivered+failed+dead) 仅终态入分母且零终态回 null 非 0%（§6），在途行计总量不入分母；AlignStatsWindow 窗口对齐（§4）：end 上取整到配置时区当前桶沿（小时桶取整点/日桶取本地午夜），start=end−窗口 非滚动 now-24h，nil loc 回退 UTC，小时桶时区无歧义、日桶界随区移动；桶索引走 (created_at−since)/bucketSecs 整除——WHERE 内非负使截断=双方言 floor，无需 date_trunc；GROUP BY 携输出别名 bucket_idx（PG 占位符重写后 SELECT/GROUP BY 同表达式参数号不同会被判两表达式 SQLSTATE 42803，别名双方言同解）。验证：internal/store/stats_test.go——6 行异形种子（3 状态×2 渠道×2 级别含空级别串、3 天跨含空桶）：总量/ByStatus/ByProvider/ByLevel 精确、3 日桶 TS/Total/Success/Failed 全对、小时窗空桶显式零、1s 半开窗边界对（since 精确行入/until 精确行出）、同库兄弟 app 零泄漏；零样本 24 全零桶+空分组非 nil+rate null；在途行 total=1+rate null；对齐臂（14:32→15:00、精确桶沿不回退、上海 22:30→上海午夜 UTC 绝对时刻 16:00、UTC/上海日界不同、nil=UTC）；故障臂沿 scriptDB 逐步弹出语义按序置障（三 dim 各位、series 存储错、坏行 scan 错、合法行走完循环后 rows.Err 浮出、bucket 0 拒绝）；PG/sqlite 固定窗一致腿（同种子深比 total/rate/三 map/逐桶 TS/Total/Success/Failed，PG 不可达自动 skip）；全量 `go test -count=1 -race -coverpkg=./...` REAL_EXIT=0、covermerge+zero_check --gate 100 GREEN（7784 块，22 零块全台账豁免归基线））
 - [ ] APP-M4-02 [P1] 在 M2 的「我的应用」列表补上有数据依据的统计摘要，标明时间范围与空数据状态。用 Vitest 验证正常、空数据与权限场景。
 - [ ] APP-M4-03 [P1] App 详情页展示 24 小时／7 天渠道趋势与失败排行，支持从图表带过滤条件跳到投递记录。按[交互稿](docs/public/design/app-platform-ui.html)走查，指标与比较窗口执行 APP-M3-00。
 
