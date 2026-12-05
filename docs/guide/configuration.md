@@ -931,6 +931,19 @@ Postgres DSNs usually carry a password reference; unresolved `$VAR` values fail 
 verbatim. A `store.dsn` with `auth.store_path` set logs a warning and wins; SQLite deployments that rely only on `auth.store_path`
 need no `store:` section at all.
 
+## History retention (history)
+
+The `history` section bounds the app-platform history tables (design §3.1, APP-M3-02). A daily cleanup job — first pass at
+boot, so a restart after downtime reaps the accumulated backlog — deletes `app_events` rows older than `retention_days` by
+their `created_at` and `app_deliveries` rows by their terminal `updated_at`, in bounded batches (5000 per DELETE). Deletion
+keys on the stored stamp, not the insert wall clock: a delivery snapshot flushed late still carries its old terminal stamp
+and is cleaned on the next pass. Each completed pass stamps a `cleanup_state` watermark per table.
+
+```yaml
+history:
+  retention_days: 7          # optional: 0 = design default of 7 days; negative values refuse to start
+```
+
 ## Worker configuration (worker)
 
 Remote worker nodes (`heraldd worker`) connect to the scheduler's management channel over WebSocket:

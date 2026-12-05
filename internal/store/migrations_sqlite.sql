@@ -96,6 +96,10 @@ CREATE INDEX IF NOT EXISTS idx_app_deliveries_app_time ON app_deliveries(app_id,
 
 CREATE INDEX IF NOT EXISTS idx_app_deliveries_status ON app_deliveries(app_id, status, updated_at);
 
+CREATE INDEX IF NOT EXISTS idx_app_events_created_at ON app_events(created_at);
+
+CREATE INDEX IF NOT EXISTS idx_app_deliveries_updated_at ON app_deliveries(updated_at);
+
 CREATE TABLE IF NOT EXISTS cleanup_state (
 	table_name  TEXT PRIMARY KEY,
 	last_run_at INTEGER NOT NULL

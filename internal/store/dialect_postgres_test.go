@@ -390,3 +390,80 @@ func TestPostgresConcurrentRotationCeiling(t *testing.T) {
 		t.Errorf("revoked birth key authenticates after reload")
 	}
 }
+
+// TestPostgresHistoryCleanup (APP-M3-02) runs the retention pass on the
+// real postgres: the batched DELETE with the seam's placeholder
+// rewriting, the delayed-write semantics, the cleanup_state watermark,
+// and the time indexes the migration adds for this scan — the compose
+// database predates the addition, so their presence here proves the
+// IF NOT EXISTS script extends an already-migrated schema.
+func TestPostgresHistoryCleanup(t *testing.T) {
+	dsn := os.Getenv(pgTestDSNEnv)
+	if dsn == "" {
+		dsn = pgTestDSNDefault
+	}
+	if !postgresReachable(t, dsn) {
+		t.Skipf("postgres unreachable at %s (start deploy/postgres-compose.yml to run this leg)", dsn)
+	}
+
+	db, err := OpenDialect(DialectPostgres, dsn)
+	if err != nil {
+		t.Fatalf("OpenDialect(postgres): %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.sql.Exec(`TRUNCATE TABLE app_events, app_deliveries, cleanup_state`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	now := time.Now()
+	old := now.Add(-8 * 24 * time.Hour).Unix()
+	fresh := now.Add(-24 * time.Hour).Unix()
+
+	insertEvent(t, db, "pg_ev_old", "her_pg_cleanup", old)
+	insertEvent(t, db, "pg_ev_new", "her_pg_cleanup", fresh)
+	stale := &AppDelivery{ID: "pg_del_old", AppID: "her_pg_cleanup", Provider: "p", Status: "delivered",
+		CreatedAt: time.Unix(old, 0), UpdatedAt: time.Unix(old, 0)}
+	live := &AppDelivery{ID: "pg_del_new", AppID: "her_pg_cleanup", Provider: "p", Status: "delivered",
+		CreatedAt: time.Unix(fresh, 0), UpdatedAt: time.Unix(fresh, 0)}
+	if err := db.SaveAppDeliveries([]*AppDelivery{stale, live}); err != nil {
+		t.Fatalf("seed deliveries: %v", err)
+	}
+
+	stats, err := db.CleanupExpiredHistory(7)
+	if err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if stats.Events != 1 || stats.Deliveries != 1 {
+		t.Fatalf("pg cleanup removed events=%d deliveries=%d, want 1/1", stats.Events, stats.Deliveries)
+	}
+	if eventExists(t, db, "pg_ev_old") {
+		t.Error("expired event survived the pg pass")
+	}
+	if !eventExists(t, db, "pg_ev_new") {
+		t.Error("fresh event deleted on pg")
+	}
+	if _, err := db.AppDeliveryByID("pg_del_old"); err != ErrNotFound {
+		t.Errorf("expired delivery: err=%v, want ErrNotFound", err)
+	}
+	if _, err := db.AppDeliveryByID("pg_del_new"); err != nil {
+		t.Errorf("fresh delivery lost on pg: %v", err)
+	}
+
+	for _, table := range []string{eventsTable, deliveriesTable} {
+		at, err := db.CleanupState(table)
+		if err != nil {
+			t.Fatalf("pg watermark %s: %v", table, err)
+		}
+		if diff := time.Since(at); diff < -time.Minute || diff > time.Minute {
+			t.Errorf("pg watermark %s drifted: %v from now", table, diff)
+		}
+	}
+
+	for _, idx := range []string{"idx_app_events_created_at", "idx_app_deliveries_updated_at"} {
+		var one int
+		if err := db.queryRow(`SELECT 1 FROM pg_indexes WHERE indexname = ?`, idx).Scan(&one); err != nil {
+			t.Errorf("retention index %s missing after migration: %v", idx, err)
+		}
+	}
+}

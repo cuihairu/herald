@@ -1164,3 +1164,26 @@ func TestStoreConfigValidateAndExpand(t *testing.T) {
 		}
 	})
 }
+
+// TestHistoryConfigValidate (APP-M3-02): retention_days must not be
+// negative; zero stays legal and means the design default of 7 days.
+func TestHistoryConfigValidate(t *testing.T) {
+	cfg := Default()
+	cfg.WebSocket.Addr = "127.0.0.1:8081"
+	cfg.Server.Addr = "127.0.0.1:8080"
+	cfg.Auth.Enabled = true
+	cfg.Auth.APIKeys["admin"] = "secret"
+	cfg.Providers["webhook"] = ProviderConfig{Type: "webhook"}
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unset retention refused: %v", err)
+	}
+	cfg.History.RetentionDays = 7
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("retention 7 refused: %v", err)
+	}
+	cfg.History.RetentionDays = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("negative retention_days accepted")
+	}
+}

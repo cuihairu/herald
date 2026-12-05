@@ -65,6 +65,11 @@ type serveDeps struct {
 	// nil unless a credential store is configured.
 	deliveryPersister *store.DeliveryPersister
 
+	// historyCleaner is the app-history reaper (APP-M3-02): a daily pass
+	// deletes app_events/app_deliveries rows past history.retention_days.
+	// nil unless a credential store is configured.
+	historyCleaner *store.HistoryCleaner
+
 	// closers run in reverse order when the serve session ends or assembly
 	// fails, so every opened resource (queue, credential store) is released
 	// exactly once on either path.
@@ -250,6 +255,20 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		persister.Start()
 		manager.SetDeliverySink(persister.Enqueue)
 		deps.deliveryPersister = persister
+	}
+
+	// History retention (§3.1, APP-M3-02): the cleaner ages app_events and
+	// app_deliveries out of the store on a daily pass, first run at boot so
+	// a restart after downtime reaps the accumulated backlog. retention
+	// unset keeps the design default of 7 days.
+	if credStore != nil {
+		days := cfg.History.RetentionDays
+		if days <= 0 {
+			days = store.DefaultRetentionDays
+		}
+		cleaner := store.NewHistoryCleaner(credStore, days)
+		cleaner.Start()
+		deps.historyCleaner = cleaner
 	}
 
 	// Create template manager
@@ -755,6 +774,13 @@ func (d *serveDeps) shutdown() {
 	if d.deliveryPersister != nil {
 		if err := d.deliveryPersister.Close(shutdownCtx); err != nil {
 			logger.Error("delivery history flush did not finish", "error", err)
+		}
+	}
+	// The reaper stops after the writer: a pass deleting rows the flush
+	// is still writing would race the upsert on the same pk.
+	if d.historyCleaner != nil {
+		if err := d.historyCleaner.Close(shutdownCtx); err != nil {
+			logger.Error("history cleaner did not stop in time", "error", err)
 		}
 	}
 	_ = d.wsServer.Stop()

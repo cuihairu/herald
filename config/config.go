@@ -82,6 +82,14 @@ type StoreConfig struct {
 	MaxOpenConns int `yaml:"max_open_conns"`
 }
 
+// HistoryConfig is the §3.1 history retention section: how long
+// app_events and app_deliveries rows stay before the daily cleanup job
+// deletes them. retention_days 0 (unset) keeps the design default of 7
+// days; negative values refuse to start.
+type HistoryConfig struct {
+	RetentionDays int `yaml:"retention_days"`
+}
+
 // Config is the herald configuration
 type Config struct {
 	Server    ServerConfig              `yaml:"server"`
@@ -127,6 +135,10 @@ type Config struct {
 	// carries the app-platform tables and the dashboard credentials on
 	// one database.
 	Store StoreConfig `yaml:"store"`
+	// History is the §3.1 retention section (APP-M3-02): the daily
+	// cleanup job ages app_events/app_deliveries rows out after
+	// retention_days (default 7).
+	History HistoryConfig `yaml:"history"`
 	// Sources configures the §8 来源适配器 (关系详设): the platform entry
 	// points that converge follow/unfollow/check actions onto the
 	// registries. Disabled (the zero value) keeps every source endpoint
@@ -698,6 +710,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Store.MaxOpenConns < 0 {
 		return fmt.Errorf("store.max_open_conns %d is negative", c.Store.MaxOpenConns)
+	}
+	if c.History.RetentionDays < 0 {
+		return fmt.Errorf("history.retention_days %d is negative", c.History.RetentionDays)
 	}
 	// The worker management channel drives register/heartbeat/ack/event and
 	// hub mutation. Binding it beyond loopback without a shared token lets

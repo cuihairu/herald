@@ -33,6 +33,11 @@ auth:
 #   dsn: "$HERALD_PG_DSN"    # postgres 连接串（URL 或关键字形式）；sqlite 时为文件路径
 #   max_open_conns: 10       # 连接池上限（仅 postgres；0=默认）
 
+# 历史保留期（可选，APP-M3-02，设计 §3.1）：app_events/app_deliveries
+# 超过 retention_days 的行由每日清理任务分批删除。0=默认 7 天；负数拒绝启动。
+# history:
+#   retention_days: 7
+
 # Provider 配置
 providers:
   # 日志 Provider (默认启用)
