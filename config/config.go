@@ -62,6 +62,26 @@ type AppPlatformConfig struct {
 	Registration string `yaml:"registration"`
 }
 
+// StoreConfig is the §3.0 storage section: the production backend for the
+// app-platform tables AND the dashboard credentials. When dsn is set it
+// owns every store face (users, apps, secrets, deliveries, api keys,
+// password hashes) so owner identity has one source of truth;
+// auth.store_path then only matters as the legacy sqlite fallback when
+// dsn is unset. Empty dsn keeps the legacy behaviour untouched.
+type StoreConfig struct {
+	// Dialect selects the backend: "sqlite" (or empty) with dsn as the
+	// database file path, "postgres" with dsn as a pgx connection string
+	// (URL or keyword form). Unknown values refuse to start.
+	Dialect string `yaml:"dialect"`
+	// DSN is the backend-specific connection target. Empty keeps the
+	// process off the §3.0 store entirely (auth.store_path stays the
+	// legacy credential face).
+	DSN string `yaml:"dsn"`
+	// MaxOpenConns caps the connection pool (postgres only; sqlite is
+	// fixed at one serialized writer). 0 keeps the built-in cap.
+	MaxOpenConns int `yaml:"max_open_conns"`
+}
+
 // Config is the herald configuration
 type Config struct {
 	Server    ServerConfig              `yaml:"server"`
@@ -103,6 +123,10 @@ type Config struct {
 	// lands the registration switch; the remaining knobs arrive with
 	// their milestones.
 	AppPlatform AppPlatformConfig `yaml:"app_platform"`
+	// Store is the §3.0 backend section (APP-M1-07): when dsn is set it
+	// carries the app-platform tables and the dashboard credentials on
+	// one database.
+	Store StoreConfig `yaml:"store"`
 	// Sources configures the §8 来源适配器 (关系详设): the platform entry
 	// points that converge follow/unfollow/check actions onto the
 	// registries. Disabled (the zero value) keeps every source endpoint
@@ -595,6 +619,10 @@ func (c *Config) ExpandEnv() {
 	}
 	c.WebSocket.AuthToken = expandEnv(c.WebSocket.AuthToken)
 	c.Worker.AuthToken = expandEnv(c.Worker.AuthToken)
+	// The §3.0 DSN usually carries a password reference ("$HERALD_PG_DSN");
+	// a literal "$VAR" left unexpanded would name a sqlite file in the
+	// working directory instead.
+	c.Store.DSN = expandEnv(c.Store.DSN)
 
 	for name, app := range c.Apps {
 		for i := range app.Tokens {
@@ -654,6 +682,22 @@ func (c *Config) Validate() error {
 	case "", "open", "approval":
 	default:
 		return fmt.Errorf("app_platform.registration %q is invalid (want open or approval)", c.AppPlatform.Registration)
+	}
+	// The §3.0 store must be startable: an unknown dialect, a postgres
+	// dialect without a DSN, or a negative pool cap all fail here rather
+	// than mid-serve. The dialect list mirrors store.ParseDialect (the
+	// runtime authority); config keeps its leaf position by not importing
+	// the store package.
+	switch c.Store.Dialect {
+	case "", "sqlite", "postgres":
+	default:
+		return fmt.Errorf("store.dialect %q is invalid (want sqlite or postgres)", c.Store.Dialect)
+	}
+	if c.Store.Dialect == "postgres" && c.Store.DSN == "" {
+		return fmt.Errorf("store.dialect postgres requires a non-empty store.dsn")
+	}
+	if c.Store.MaxOpenConns < 0 {
+		return fmt.Errorf("store.max_open_conns %d is negative", c.Store.MaxOpenConns)
 	}
 	// The worker management channel drives register/heartbeat/ack/event and
 	// hub mutation. Binding it beyond loopback without a shared token lets

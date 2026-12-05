@@ -1092,3 +1092,75 @@ audiences:
 		t.Errorf("audience parse: %+v", ops)
 	}
 }
+
+// APP-M1-07: the §3.0 store section must be startable — unknown dialects,
+// postgres without a DSN, and negative pool caps refuse to start; a DSN
+// with environment references expands like every other secret.
+func TestStoreConfigValidateAndExpand(t *testing.T) {
+	base := func(t *testing.T) *Config {
+		t.Helper()
+		cfg := Default()
+		cfg.WebSocket.Addr = "127.0.0.1:8081"
+		cfg.Server.Addr = "127.0.0.1:8080"
+		cfg.Auth.Enabled = true
+		cfg.Auth.APIKeys["admin"] = "secret"
+		cfg.Providers["webhook"] = ProviderConfig{Type: "webhook"}
+		return cfg
+	}
+
+	t.Run("empty store section valid", func(t *testing.T) {
+		if err := base(t).Validate(); err != nil {
+			t.Errorf("empty store: %v", err)
+		}
+	})
+
+	t.Run("unknown dialect refused", func(t *testing.T) {
+		cfg := base(t)
+		cfg.Store.Dialect = "mysql"
+		cfg.Store.DSN = "/tmp/whatever"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "store.dialect") {
+			t.Errorf("unknown dialect: got %v", err)
+		}
+	})
+
+	t.Run("postgres without dsn refused", func(t *testing.T) {
+		cfg := base(t)
+		cfg.Store.Dialect = "postgres"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "store.dsn") {
+			t.Errorf("postgres without dsn: got %v", err)
+		}
+	})
+
+	t.Run("postgres with dsn accepted", func(t *testing.T) {
+		cfg := base(t)
+		cfg.Store.Dialect = "postgres"
+		cfg.Store.DSN = "postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable"
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("postgres with dsn: %v", err)
+		}
+	})
+
+	t.Run("negative pool cap refused", func(t *testing.T) {
+		cfg := base(t)
+		cfg.Store.Dialect = "postgres"
+		cfg.Store.DSN = "postgres://localhost/db"
+		cfg.Store.MaxOpenConns = -1
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "max_open_conns") {
+			t.Errorf("negative cap: got %v", err)
+		}
+	})
+
+	t.Run("dsn expands environment references", func(t *testing.T) {
+		t.Setenv("HERALD_TEST_STORE_DSN", "postgres://pg.example.test/herald")
+		cfg := base(t)
+		cfg.Store.Dialect = "postgres"
+		cfg.Store.DSN = "$HERALD_TEST_STORE_DSN"
+		cfg.ExpandEnv()
+		if cfg.Store.DSN != "postgres://pg.example.test/herald" {
+			t.Errorf("expanded dsn: %q", cfg.Store.DSN)
+		}
+	})
+}

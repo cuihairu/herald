@@ -180,10 +180,34 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 	})
 
 	// Credential store (optional): dashboard-minted API keys and rotated
-	// password hashes persist in sqlite when auth.store_path is set. The
-	// rotated password wins over the config seed on the next start.
+	// password hashes persist across restarts, and — via store.dsn
+	// (APP-M1-07, design §3.0) — the same database carries the whole app
+	// platform. store.dsn wins whenever set; auth.store_path stays the
+	// legacy sqlite fallback so existing deployments keep booting. With
+	// both configured the DSN owns the process and the sqlite path is
+	// logged-and-ignored: owner identity must not fork across two stores.
 	var credStore *store.DB
-	if cfg.Auth.StorePath != "" {
+	switch {
+	case cfg.Store.DSN != "":
+		dialect, derr := store.ParseDialect(cfg.Store.Dialect)
+		if derr != nil {
+			logger.Error("invalid store dialect", "dialect", cfg.Store.Dialect, "error", derr)
+			return deps.fail()
+		}
+		cs, oerr := store.OpenDialect(dialect, cfg.Store.DSN)
+		if oerr != nil {
+			logger.Error("failed to open store", "dialect", dialect, "error", oerr)
+			return deps.fail()
+		}
+		cs.SetMaxOpenConns(cfg.Store.MaxOpenConns)
+		deps.closers = append(deps.closers, func() { _ = cs.Close() })
+		a.SetPasswordStore(cs)
+		a.SetAPIKeyHashes(cs)
+		credStore = cs
+		if cfg.Auth.StorePath != "" {
+			logger.Warn("auth.store_path ignored: store.dsn owns the credential store", "path", cfg.Auth.StorePath)
+		}
+	case cfg.Auth.StorePath != "":
 		cs, err := store.Open(cfg.Auth.StorePath)
 		if err != nil {
 			logger.Error("failed to open credential store", "path", cfg.Auth.StorePath, "error", err)
@@ -193,6 +217,17 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		a.SetPasswordStore(cs)
 		a.SetAPIKeyHashes(cs)
 		credStore = cs
+	}
+
+	// First-boot credential mirror (APP-M1-07): config-seeded admins get
+	// their bcrypt hash into the store so owner resolution resolves them
+	// before any rotation or registration. Hashes already in the store
+	// are left alone, so rotated credentials keep winning.
+	if credStore != nil {
+		if err := a.SeedAdminPasswordStore(credStore); err != nil {
+			logger.Error("failed to seed admin credentials into the store", "error", err)
+			return deps.fail()
+		}
 	}
 
 	// Self-registration (§6 app_platform.registration): accounts persist

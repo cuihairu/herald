@@ -120,6 +120,15 @@ func openPostgres(dsn string) (*DB, error) {
 	return db, nil
 }
 
+// SetMaxOpenConns overrides the connection-pool cap after opening. Only a
+// positive value applies: zero or negative keeps the dialect defaults
+// (sqlite's single serialized writer, postgres' small shared-cluster cap).
+func (db *DB) SetMaxOpenConns(n int) {
+	if n > 0 {
+		db.sql.SetMaxOpenConns(n)
+	}
+}
+
 // Open is the legacy sqlite entry point kept for existing call sites
 // (cmd/heraldd/serve.go and the test suite). It forwards to OpenDialect so
 // behaviour stays byte-identical with the pre-split implementation.

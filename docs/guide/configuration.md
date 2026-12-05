@@ -910,7 +910,26 @@ auth:
   login_burst: 3                   # optional: burst allowance; 0 = default 5
   admin_user:               # optional: Dashboard login account (username -> password)
     admin: "$HERALD_ADMIN_PASSWORD"
+  store_path: ./data/herald.db   # optional: sqlite credential store (dashboard-minted API keys + rotated password hashes survive restart)
 ```
+
+## Storage configuration (store)
+
+The optional `store` section points herald at a real database (design §3.0, APP-M1-07). When `store.dsn` is set it becomes the single
+database of the process: the app-platform tables (apps, secrets, events, deliveries, users) and the dashboard credentials
+(`auth.store_path` is ignored — owner identity then has one source of truth). When unset, `auth.store_path` remains the legacy
+sqlite fallback and the app platform stays process-local.
+
+```yaml
+store:
+  dialect: postgres          # optional: postgres (recommended, fleet default) or sqlite; empty = sqlite
+  dsn: "$HERALD_PG_DSN"      # postgres connection string (URL or keyword form); for sqlite this is the database file path
+  max_open_conns: 10         # optional: connection-pool cap (postgres only; 0 = default cap)
+```
+
+Postgres DSNs usually carry a password reference; unresolved `$VAR` values fail startup rather than reaching the database
+verbatim. A `store.dsn` with `auth.store_path` set logs a warning and wins; SQLite deployments that rely only on `auth.store_path`
+need no `store:` section at all.
 
 ## Worker configuration (worker)
 

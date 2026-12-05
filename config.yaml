@@ -21,6 +21,17 @@ auth:
   # 使用真实口令，切勿用占位值。
   admin_user:
     admin: "$HERALD_ADMIN_PASSWORD"
+  # 凭证库（可选，sqlite 文件）：Dashboard 铸造的 API key 与轮换口令哈希跨重启保存。
+  # store.dsn 一旦设置，它成为进程唯一数据库，此项被忽略（以日志提示）。
+  # store_path: ./data/herald.db
+
+# 存储后端（可选，APP-M1-07，设计 §3.0）：store.dsn 设置后为进程唯一数据库，
+# 承载应用平台六表 + Dashboard 凭证（user_credentials/api_keys）。
+# 不设置则回退 auth.store_path（sqlite 遗留面）。未设 HERALD_PG_DSN 前保持注释。
+# store:
+#   dialect: postgres        # postgres（推荐，舰队默认）或 sqlite；空=sqlite
+#   dsn: "$HERALD_PG_DSN"    # postgres 连接串（URL 或关键字形式）；sqlite 时为文件路径
+#   max_open_conns: 10       # 连接池上限（仅 postgres；0=默认）
 
 # Provider 配置
 providers:

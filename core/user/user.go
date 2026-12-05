@@ -88,6 +88,21 @@ func (m *Manager) Authenticate(username, password string) (*User, error) {
 	return user, nil
 }
 
+// PasswordHash exposes the stored credential for username without
+// revealing whether it is a hash or a legacy value. ok=false when the
+// manager holds no such user. Callers mirror credentials into a
+// persistent store with this (the in-memory entry already carries the
+// bcrypt form seeded by CreateDefaultUser), so re-hashing is unnecessary.
+func (m *Manager) PasswordHash(username string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	u, ok := m.users[username]
+	if !ok {
+		return "", false
+	}
+	return u.Password, true
+}
+
 // migratePassword re-stores password as a bcrypt hash if the entry still
 // carries the hash it had when the legacy-format match happened.
 func (m *Manager) migratePassword(username, stored, password string) {
@@ -270,6 +285,14 @@ func hashPassword(password string) (string, error) {
 // in memory (so a failed persist leaves the old credential intact).
 func HashPassword(password string) (string, error) {
 	return hashPassword(password)
+}
+
+// VerifyPassword checks a password against its stored hash (bcrypt, or
+// the legacy pre-2026-10 encoding). Exported for the auth layer's
+// store-backed login fallback: accounts that live only in the persistent
+// store have no in-memory entry to Authenticate against.
+func VerifyPassword(hashedPassword, password string) bool {
+	return verifyPassword(hashedPassword, password)
 }
 
 // isBcryptHash reports whether the stored hash is bcrypt format ("$2").

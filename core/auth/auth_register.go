@@ -45,6 +45,11 @@ type UserStore interface {
 	// lazily on their first console operation). The login gate consults
 	// this before running bcrypt so pending accounts are refused cheaply.
 	UserStatus(username string) (status string, ok bool, err error)
+	// UserIDByUsername resolves the platform user id for JWT claims.
+	// The store-backed login fallback (APP-M1-07) needs it: registered
+	// accounts live only here after a process restart, so their identity
+	// cannot come from the in-memory manager.
+	UserIDByUsername(username string) (userID string, ok bool, err error)
 }
 
 // ErrUsernameTaken reports a duplicate registration. Defined here so both

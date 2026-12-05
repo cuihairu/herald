@@ -24,12 +24,14 @@ type memUserStore struct {
 	mu     sync.Mutex
 	hashes map[string]string // username -> password hash
 	status map[string]string // username -> registration status
+	ids    map[string]string // username -> platform user id
 }
 
 func newMemUserStore() *memUserStore {
 	return &memUserStore{
 		hashes: make(map[string]string),
 		status: make(map[string]string),
+		ids:    make(map[string]string),
 	}
 }
 
@@ -41,6 +43,7 @@ func (m *memUserStore) CreateUser(username, hash, status string) error {
 	}
 	m.hashes[username] = hash
 	m.status[username] = status
+	m.ids[username] = "usr_mem_" + username
 	return nil
 }
 
@@ -64,6 +67,14 @@ func (m *memUserStore) UserStatus(username string) (string, bool, error) {
 	defer m.mu.Unlock()
 	s, ok := m.status[username]
 	return s, ok, nil
+}
+
+// UserIDByUsername resolves a stored id (the store-login fallback seam).
+func (m *memUserStore) UserIDByUsername(username string) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.ids[username]
+	return id, ok, nil
 }
 
 // setStatus moves a registration status (the approval double).

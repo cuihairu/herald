@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sort"
@@ -145,6 +146,37 @@ func (a *Auth) SetPasswordStore(ps PasswordStore) {
 	}
 }
 
+// SeedAdminPasswordStore mirrors config-seeded admin credentials into the
+// persistent store on first boot (APP-M1-07): with store.dsn wired, the
+// store is the single source of every dashboard credential, so owner
+// resolution (EnsureAdminUser) must resolve a config admin before that
+// admin has ever rotated or registered. Existing hashes are left
+// untouched — the rotated credential keeps winning over the bootstrap one
+// (see SetPasswordStore), which also means a later config password change
+// does not resurrect the bootstrap credential.
+func (a *Auth) SeedAdminPasswordStore(ps PasswordStore) error {
+	if ps == nil {
+		return nil
+	}
+	for _, username := range a.adminUsers {
+		_, ok, err := ps.PasswordHash(username)
+		if err != nil {
+			return fmt.Errorf("seed admin %s: %w", username, err)
+		}
+		if ok {
+			continue
+		}
+		hash, hasUser := a.userManager.PasswordHash(username)
+		if !hasUser {
+			continue
+		}
+		if err := ps.SetPasswordHash(username, hash); err != nil {
+			return fmt.Errorf("seed admin %s: %w", username, err)
+		}
+	}
+	return nil
+}
+
 // ChangePassword validates the old password, stores the new bcrypt hash
 // and persists it through the password store when one is wired.
 func (a *Auth) ChangePassword(username, oldPassword, newPassword string) error {
@@ -159,7 +191,12 @@ func (a *Auth) ChangePassword(username, oldPassword, newPassword string) error {
 	}
 
 	if _, err := a.userManager.Authenticate(username, oldPassword); err != nil {
-		return errInvalidOldPassword
+		// Store-only accounts (registered before a restart) have no
+		// in-memory entry; verify against the persisted credential so
+		// rotation keeps working across restarts.
+		if _, ok := a.authenticateStoreUser(username, oldPassword); !ok {
+			return errInvalidOldPassword
+		}
 	}
 	newHash, err := user.HashPassword(newPassword)
 	if err != nil {
@@ -532,6 +569,50 @@ func (a *Auth) authenticateJWT(r *http.Request) *jwt.Claims {
 }
 
 // HandleLogin handles login requests
+// respondLogin mints a JWT and writes the login response body shared by
+// the in-memory and store-backed authentication paths.
+func (a *Auth) respondLogin(w http.ResponseWriter, userID, username, role string) {
+	token, err := a.jwtManager.Generate(userID, username, role)
+	if err != nil {
+		a.respondError(w, http.StatusInternalServerError, "failed to generate token")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(&LoginResponse{
+		Token: token,
+		User: &User{
+			ID:       userID,
+			Username: username,
+			Role:     role,
+		},
+	})
+}
+
+// authenticateStoreUser verifies a dashboard credential that lives only
+// in the persistent store: self-registered accounts have no in-memory
+// entry once the process restarts (APP-M1-07 restart persistence). The
+// registration gate above already refused pending/disabled rows, so a
+// verifiable hash here is an active user. Role stays "user" — config
+// admins keep their admin role through the in-memory path, and an admin
+// removed from the config de-escalates to this one.
+func (a *Auth) authenticateStoreUser(username, password string) (*Identity, bool) {
+	if a.passwordStore == nil || a.userStore == nil {
+		return nil, false
+	}
+	hash, ok, err := a.passwordStore.PasswordHash(username)
+	if err != nil || !ok {
+		return nil, false
+	}
+	if !user.VerifyPassword(hash, password) {
+		return nil, false
+	}
+	userID, hasRow, err := a.userStore.UserIDByUsername(username)
+	if err != nil || !hasRow {
+		return nil, false
+	}
+	return &Identity{UserID: userID, Username: username, Role: RoleUser}, true
+}
+
 func (a *Auth) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -575,30 +656,23 @@ func (a *Auth) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Authenticate user
+	// Authenticate user. The in-memory manager carries config seeds and
+	// this process's registrations; accounts that live only in the
+	// persistent store (registered before a restart) fall back to the
+	// store credential (APP-M1-07 restart persistence).
 	u, err := a.userManager.Authenticate(req.Username, req.Password)
 	if err != nil {
-		a.respondError(w, http.StatusUnauthorized, "invalid username or password")
+		storeID, ok := a.authenticateStoreUser(req.Username, req.Password)
+		if !ok {
+			a.respondError(w, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
+		a.respondLogin(w, storeID.UserID, storeID.Username, storeID.Role)
 		return
 	}
 
-	// Generate token
-	token, err := a.jwtManager.Generate(u.ID, u.Username, u.Role)
-	if err != nil {
-		a.respondError(w, http.StatusInternalServerError, "failed to generate token")
-		return
-	}
-
-	// Send response
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(&LoginResponse{
-		Token: token,
-		User: &User{
-			ID:       u.ID,
-			Username: u.Username,
-			Role:     u.Role,
-		},
-	})
+	// Generate token and send the shared response body.
+	a.respondLogin(w, u.ID, u.Username, u.Role)
 }
 
 // clientIP extracts the remote address host, falling back to a constant for
@@ -657,6 +731,32 @@ func (a *Auth) HandleMe(w http.ResponseWriter, r *http.Request) {
 
 	u, err := a.userManager.GetUser(claims.Username)
 	if err != nil {
+		// Store-only accounts (registered before a restart) have no
+		// in-memory entry. Their users row decides: an active account
+		// answers from the validated claims, pending/disabled are
+		// refused exactly like the login gate, and a row-less username
+		// keeps the historical 404 instead of echoing a ghost identity.
+		if a.userStore != nil {
+			status, ok, serr := a.userStore.UserStatus(claims.Username)
+			if serr == nil && ok {
+				switch status {
+				case UserStatusPending:
+					a.respondError(w, http.StatusForbidden, "account pending approval")
+					return
+				case UserStatusDisabled:
+					a.respondError(w, http.StatusForbidden, "account disabled")
+					return
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(&User{
+						ID:       claims.UserID,
+						Username: claims.Username,
+						Role:     claims.Role,
+					})
+					return
+				}
+			}
+		}
 		a.respondError(w, http.StatusNotFound, "user not found")
 		return
 	}
