@@ -48,7 +48,7 @@ func TestOpenDialectSQLiteLegacyParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer viaLegacy.Close()
+	defer func() { _ = viaLegacy.Close() }()
 	if _, err := viaLegacy.CreateAPIKey("parity-legacy"); err != nil {
 		t.Fatalf("CreateAPIKey via legacy Open: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestOpenDialectSQLiteLegacyParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenDialect(sqlite): %v", err)
 	}
-	defer viaDialect.Close()
+	defer func() { _ = viaDialect.Close() }()
 	if _, err := viaDialect.CreateAPIKey("parity-dialect"); err != nil {
 		t.Fatalf("CreateAPIKey via OpenDialect: %v", err)
 	}

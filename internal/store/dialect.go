@@ -41,16 +41,6 @@ func ParseDialect(raw string) (Dialect, error) {
 	}
 }
 
-// driverFor maps a dialect to its database/sql driver name. Indirection
-// mirrors the legacy sqliteDriver seam so tests can keep injecting failure
-// drivers.
-func driverFor(d Dialect) string {
-	if d == DialectPostgres {
-		return pgDriver
-	}
-	return sqliteDriver
-}
-
 // pgDriver is the postgres driver-name seam (same rationale as sqliteDriver).
 var pgDriver = "pgx"
 

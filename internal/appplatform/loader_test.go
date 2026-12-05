@@ -1,8 +1,6 @@
 package appplatform
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"testing"
 
 	"github.com/cuihairu/herald/core/apps"
@@ -12,11 +10,6 @@ import (
 // APP-M1-05 acceptance for the §2.3 merge: config seeds stay first-class,
 // store apps load in (hash-backed) unless their key collides with a seed —
 // those are refused and reported, never fatal, never overwriting config.
-
-func hashOf(plain string) string {
-	sum := sha256.Sum256([]byte(plain))
-	return hex.EncodeToString(sum[:])
-}
 
 func newTestRegistry(t *testing.T) *apps.Registry {
 	t.Helper()

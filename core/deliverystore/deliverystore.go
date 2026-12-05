@@ -110,7 +110,7 @@ func (s *Store) Put(d *Delivery) {
 
 	// Terminal only on the transition into it: a re-settled row (defensive
 	// — the state machine settles once) must not re-fire the sink.
-	fire = s.sink != nil && IsTerminal(d.Status) && !(had && IsTerminal(prev.Status))
+	fire = s.sink != nil && IsTerminal(d.Status) && (!had || !IsTerminal(prev.Status))
 
 	for len(s.order) > s.limit {
 		drop := s.order[0]

@@ -9,7 +9,7 @@ import (
 
 func TestRuntimeAppsFeedsRegistryLoader(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	owner := seedUser(t, db)
 
 	created, err := db.CreateAppWithSecret(owner, "Feed fixture")
@@ -76,7 +76,7 @@ func TestRuntimeAppsFeedsRegistryLoader(t *testing.T) {
 
 func TestRuntimeAppsFreshStore(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	rows, err := db.RuntimeApps()
 	if err != nil {
 		t.Fatalf("RuntimeApps: %v", err)
@@ -88,7 +88,7 @@ func TestRuntimeAppsFreshStore(t *testing.T) {
 
 func TestDisableAppMarksRow(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	owner := seedUser(t, db)
 	created, err := db.CreateAppWithSecret(owner, "Disable fixture")
 	if err != nil {

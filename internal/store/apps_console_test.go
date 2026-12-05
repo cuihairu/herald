@@ -12,7 +12,7 @@ import (
 
 func TestEnsureAdminUserReusesAndRefuses(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if err := db.SetPasswordHash("admin", "bcrypt-hash"); err != nil {
 		t.Fatalf("seed admin credential: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestEnsureAdminUserReusesAndRefuses(t *testing.T) {
 
 func TestConsoleAppsListWithStats(t *testing.T) {
 	db := tempStore(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if err := db.SetPasswordHash("admin", "bcrypt-hash"); err != nil {
 		t.Fatal(err)
 	}

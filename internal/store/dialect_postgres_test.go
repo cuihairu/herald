@@ -35,7 +35,7 @@ func postgresReachable(t *testing.T, dsn string) bool {
 	if err != nil {
 		return false
 	}
-	defer handle.Close()
+	defer func() { _ = handle.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return handle.PingContext(ctx) == nil
@@ -54,7 +54,7 @@ func TestPostgresMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenDialect(postgres): %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// 1. Every expected table exists: the six app-platform tables plus the
 	// two legacy ones the postgres script must carry like the sqlite script.
@@ -263,7 +263,7 @@ func TestPostgresCreateUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenDialect(postgres): %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	if _, err := db.sql.Exec(`TRUNCATE TABLE users CASCADE`); err != nil {
 		t.Fatalf("truncate users: %v", err)

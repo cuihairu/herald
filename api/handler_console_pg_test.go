@@ -175,7 +175,7 @@ func TestConsoleAppsIntegrationPostgres(t *testing.T) {
 	if code, _ = consolePGCall(t, env, "POST", "/api/v1/console/apps/"+appID+"/disable", ""); code != http.StatusOK {
 		t.Fatalf("disable on pg: %d", code)
 	}
-	reg.DisableApp(appID)
+	_ = reg.DisableApp(appID)
 	if _, ok := reg.Authenticate(appID, rotatedSecret); ok {
 		t.Error("disabled app authenticates in the registry")
 	}
