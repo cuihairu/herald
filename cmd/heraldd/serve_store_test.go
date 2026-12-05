@@ -45,14 +45,18 @@ func TestAssembleServeStoreBackend(t *testing.T) {
 		mustNotExist string
 	}{
 		{
-			name:      "legacy auth.store_path keeps working",
-			cfg:       func(dir string) *config.Config { return &config.Config{Auth: config.AuthConfig{StorePath: filepath.Join(dir, "legacy.db")}} },
+			name: "legacy auth.store_path keeps working",
+			cfg: func(dir string) *config.Config {
+				return &config.Config{Auth: config.AuthConfig{StorePath: filepath.Join(dir, "legacy.db")}}
+			},
 			wantStore: true,
 			mustExist: "legacy",
 		},
 		{
-			name:      "store.dsn selects the sqlite path",
-			cfg:       func(dir string) *config.Config { return &config.Config{Store: config.StoreConfig{DSN: filepath.Join(dir, "store.db")}} },
+			name: "store.dsn selects the sqlite path",
+			cfg: func(dir string) *config.Config {
+				return &config.Config{Store: config.StoreConfig{DSN: filepath.Join(dir, "store.db")}}
+			},
 			wantStore: true,
 			mustExist: "store",
 		},
@@ -69,8 +73,10 @@ func TestAssembleServeStoreBackend(t *testing.T) {
 			mustNotExist: "legacy",
 		},
 		{
-			name:         "postgres is refused when the DSN is unreachable",
-			cfg:          func(dir string) *config.Config { return &config.Config{Store: config.StoreConfig{Dialect: "postgres", DSN: noListen}} },
+			name: "postgres is refused when the DSN is unreachable",
+			cfg: func(dir string) *config.Config {
+				return &config.Config{Store: config.StoreConfig{Dialect: "postgres", DSN: noListen}}
+			},
 			wantErr:      true,
 			mustNotExist: "legacy",
 		},
