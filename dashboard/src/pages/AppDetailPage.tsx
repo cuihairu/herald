@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Alert, Button, Card, Col, Row, Segmented, Select, Space, Table, Tag, Typography, message } from 'antd'
+import { Alert, Button, Card, Col, Row, Segmented, Select, Space, Switch, Table, Tag, Typography, message } from 'antd'
 import { ArrowLeftOutlined } from '@ant-design/icons'
 import { heraldApi } from '../api'
 import { errMsg } from './ApiKeysPage'
@@ -38,9 +38,13 @@ export default function AppDetailPage() {
   const [fSince, setFSince] = useState('')
   const [fUntil, setFUntil] = useState('')
   const [page, setPage] = useState(1)
+  // 简报脸（APP-M5-02）：开关状态 + 最近闭窗的渲染文本 + 绑定诊断，
+  // 一次预览拉取全带上；切换开关只改 enabled，不重拉文本。
+  const [briefFace, setBriefFace] = useState<any>(null)
 
   useEffect(() => {
     fetchDetail(id)
+    fetchBrief(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   // 窗口切换即重拉统计；挂载时本 effect 也跑首拉，不重复挂两份。
@@ -85,6 +89,27 @@ export default function AppDetailPage() {
       message.error(errMsg(err, '加载投递记录失败'))
     } finally {
       setRowsLoading(false)
+    }
+  }
+
+  // 简报预览只渲染：拉取的是最近闭窗的文本与绑定诊断，不发也不占发送台账。
+  async function fetchBrief(appId: string) {
+    try {
+      const res: any = await heraldApi.getMyAppBriefPreview(appId)
+      setBriefFace(res.data)
+    } catch (err: any) {
+      message.error(errMsg(err, '加载简报预览失败'))
+    }
+  }
+
+  async function toggleBrief(checked: boolean) {
+    try {
+      const res: any = await heraldApi.setMyAppBrief(id, checked)
+      // 开关在预览落地前是禁用的，走到这里 briefFace 必已存在。
+      setBriefFace((f: any) => ({ ...f, enabled: res.data.enabled }))
+      message.success(checked ? '简报已开启' : '简报已关闭')
+    } catch (err: any) {
+      message.error(errMsg(err, '切换简报开关失败'))
     }
   }
 
@@ -282,6 +307,40 @@ export default function AppDetailPage() {
               </Card>
             </Col>
           </Row>
+          <Card
+            title="统计简报"
+            size="small"
+            style={{ marginTop: 16 }}
+            extra={
+              <Space size={8}>
+                <Typography.Text type="secondary">简报开关</Typography.Text>
+                <Switch
+                  checked={!!briefFace?.enabled}
+                  disabled={!briefFace}
+                  onChange={(v) => toggleBrief(v as boolean)}
+                />
+              </Space>
+            }
+          >
+            {briefFace ? (
+              <>
+                {briefFace.diagnosis ? (
+                  <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={briefFace.diagnosis} />
+                ) : null}
+                <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{briefFace.text}</pre>
+                {(briefFace.channels ?? []).length > 0 && (
+                  <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 8, fontSize: 12 }}>
+                    发送渠道：{briefFace.channels.join('、')}
+                  </Typography.Paragraph>
+                )}
+              </>
+            ) : (
+              <Typography.Text type="secondary">加载中…</Typography.Text>
+            )}
+            <Typography.Paragraph type="secondary" style={{ margin: '8px 0 0', fontSize: 12 }}>
+              预览为最近一个已关闭窗口的渲染结果，只渲染不发送；开关下一个简报周期生效。
+            </Typography.Paragraph>
+          </Card>
           <Card title="投递记录" size="small" style={{ marginTop: 16 }}>
             <Space style={{ marginBottom: 12 }}>
               <Select

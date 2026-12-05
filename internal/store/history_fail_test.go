@@ -14,9 +14,11 @@ import (
 
 func TestCleanupExpiredHistoryContinuesPastAFailedTable(t *testing.T) {
 	boom := errors.New("history table wedged")
-	// Both table passes hit the DELETE fault: each arm is logged and the
-	// pass reports the deliveries error with both stats at zero.
-	db, _ := scriptDB(t, DialectSQLite, stepFail(boom), stepFail(boom))
+	// The table passes hit the DELETE fault: each arm is logged and the
+	// pass reports the deliveries error with all stats at zero. The
+	// brief-ledger pass after them stays scripted (empty batch +
+	// watermark).
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom), stepFail(boom), scriptedStep{}, scriptedStep{})
 	stats, err := db.CleanupExpiredHistory(7)
 	if !errors.Is(err, boom) {
 		t.Fatalf("expected the wedged-table error, got %v", err)
@@ -28,7 +30,8 @@ func TestCleanupExpiredHistoryContinuesPastAFailedTable(t *testing.T) {
 
 func TestCleanupExpiredHistorySurfacesRowCountFaults(t *testing.T) {
 	boom := errors.New("rows affected refused")
-	db, _ := scriptDB(t, DialectSQLite, stepResultErr(boom), stepResultErr(boom))
+	db, _ := scriptDB(t, DialectSQLite,
+		stepResultErr(boom), stepResultErr(boom), scriptedStep{}, scriptedStep{})
 	if _, err := db.CleanupExpiredHistory(7); !errors.Is(err, boom) {
 		t.Fatalf("expected the row-count error, got %v", err)
 	}
@@ -42,6 +45,7 @@ func TestCleanupExpiredHistorySurfacesWatermarkFaults(t *testing.T) {
 	db, _ := scriptDB(t, DialectSQLite,
 		scriptedStep{}, stepFail(boom),
 		scriptedStep{}, stepFail(boom),
+		scriptedStep{}, scriptedStep{},
 	)
 	stats, err := db.CleanupExpiredHistory(7)
 	if !errors.Is(err, boom) {
@@ -100,7 +104,7 @@ func TestHistoryCleanerLifecycle(t *testing.T) {
 
 func TestHistoryCleanerLogsAFailedPass(t *testing.T) {
 	boom := errors.New("store wedged")
-	db, _ := scriptDB(t, DialectSQLite, stepFail(boom), stepFail(boom))
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom), stepFail(boom), scriptedStep{}, scriptedStep{})
 	c := &HistoryCleaner{db: db, retentionDays: 7, interval: time.Hour, stop: make(chan struct{})}
 
 	// Failure is logged, not fatal — and not a panic.

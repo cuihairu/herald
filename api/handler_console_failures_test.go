@@ -78,6 +78,10 @@ func consoleRequestAs(t *testing.T, h *Handler, id *auth.Identity, method, path,
 		h.HandleConsoleAppSecretByID(w, req)
 	case strings.Contains(path, "/stats"):
 		h.HandleConsoleAppStats(w, req)
+	case strings.HasSuffix(path, "/brief/preview"):
+		h.HandleConsoleAppBriefPreview(w, req)
+	case strings.HasSuffix(path, "/brief"):
+		h.HandleConsoleAppBrief(w, req)
 	default:
 		h.HandleConsoleAppByID(w, req)
 	}

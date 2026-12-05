@@ -263,5 +263,15 @@ describe('api', () => {
     await heraldApi.getMyAppDeliveries('her_x', { status: 'failed', offset: 50 })
     expect(seen!.url).toBe('/console/apps/her_x/deliveries')
     expect(seen!.params).toEqual({ status: 'failed', offset: 50 })
+
+    // 简报开关与预览（APP-M5-02）。
+    await heraldApi.setMyAppBrief('her_x', false)
+    expect(seen!.url).toBe('/console/apps/her_x/brief')
+    expect(seen!.method).toBe('post')
+    expect(seen!.data).toBe(JSON.stringify({ enabled: false }))
+
+    await heraldApi.getMyAppBriefPreview('her_x')
+    expect(seen!.url).toBe('/console/apps/her_x/brief/preview')
+    expect(seen!.method).toBe('get')
   })
 })

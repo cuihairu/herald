@@ -121,6 +121,10 @@ type NotificationService struct {
 	// first, falling back to reference expansion for zero-surface
 	// audiences. nil keeps dispatch purely on expansion.
 	surfaces *audience.SurfaceRegistry
+	// briefLedger is the APP-M5-02 send dedup ledger (store.DB): a
+	// repeated trigger of the same app×window delivers once. nil keeps
+	// SendBrief refusing to send (see SetBriefLedger).
+	briefLedger BriefLedger
 }
 
 // NewNotificationService creates a new NotificationService. The dedup

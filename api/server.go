@@ -354,6 +354,11 @@ func NewServer(config *Config) *Server {
 	mux.HandleFunc("DELETE /api/v1/console/apps/{id}/secrets/{sid}", s.withAuth(s.handler.HandleConsoleAppSecretByID))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/disable", s.withAuth(s.handler.HandleConsoleAppStatus))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/enable", s.withAuth(s.handler.HandleConsoleAppStatus))
+	// APP-M5-02: per-app briefing switch and the render-only preview,
+	// both behind the M2-03 console gate. Unqualified methods — the
+	// handlers own their 405 (same rationale as the stats face).
+	mux.HandleFunc("/api/v1/console/apps/{id}/brief", s.withAuth(s.handler.HandleConsoleAppBrief))
+	mux.HandleFunc("/api/v1/console/apps/{id}/brief/preview", s.withAuth(s.handler.HandleConsoleAppBriefPreview))
 	// Registration approval face (APP-M2-02/M2-03): operator queue and
 	// approval — global management, admin-only.
 	mux.HandleFunc("GET /api/v1/console/users", s.withAdmin(s.handler.HandleConsoleUsers))

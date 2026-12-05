@@ -34,12 +34,14 @@ const (
 const (
 	eventsTable     = "app_events"
 	deliveriesTable = "app_deliveries"
+	briefsTable     = "app_briefs"
 )
 
 // HistoryCleanupStats reports one cleanup pass.
 type HistoryCleanupStats struct {
 	Events     int64     `json:"events"`
 	Deliveries int64     `json:"deliveries"`
+	Briefs     int64     `json:"briefs"`
 	StartedAt  time.Time `json:"started_at"`
 }
 
@@ -68,13 +70,27 @@ func (db *DB) CleanupExpiredHistory(retentionDays int) (HistoryCleanupStats, err
 	cutoff := stats.StartedAt.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
 
 	var firstErr error
-	stats.Events, firstErr = db.cleanupTable(eventsTable, "created_at", cutoff, cleanupBatchSize)
-	if firstErr != nil {
-		logger.Error("history cleanup failed", "table", eventsTable, "error", firstErr)
+	var err error
+	stats.Events, err = db.cleanupTable(eventsTable, "created_at", cutoff, cleanupBatchSize)
+	if err != nil {
+		logger.Error("history cleanup failed", "table", eventsTable, "error", err)
+		firstErr = err
 	}
-	stats.Deliveries, firstErr = db.cleanupTable(deliveriesTable, "updated_at", cutoff, cleanupBatchSize)
-	if firstErr != nil {
-		logger.Error("history cleanup failed", "table", deliveriesTable, "error", firstErr)
+	stats.Deliveries, err = db.cleanupTable(deliveriesTable, "updated_at", cutoff, cleanupBatchSize)
+	if err != nil {
+		logger.Error("history cleanup failed", "table", deliveriesTable, "error", err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	// The brief ledger (APP-M5-02) ages on window_until — a row lives as
+	// long as the stats window it summarizes, then goes with them.
+	stats.Briefs, err = db.cleanupTable(briefsTable, "window_until", cutoff, cleanupBatchSize)
+	if err != nil {
+		logger.Error("history cleanup failed", "table", briefsTable, "error", err)
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
 	return stats, firstErr
 }

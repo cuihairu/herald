@@ -148,10 +148,13 @@ type ErrorRow struct {
 	Count     int
 }
 
-// AppRef identifies a briefing target.
+// AppRef identifies a briefing target. Owner is the owner's username —
+// the audience-registry key the sender resolves the recipient channels
+// through (APP-M5-02: 收件人 = owner 用户绑定的渠道).
 type AppRef struct {
 	AppID       string
 	DisplayName string
+	Owner       string
 }
 
 // Window is a closed [Since, Until) aggregation window.

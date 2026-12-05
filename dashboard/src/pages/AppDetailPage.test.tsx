@@ -9,6 +9,8 @@ vi.mock('../api', () => ({
     getMyApp: vi.fn(),
     getMyAppStats: vi.fn(),
     getMyAppDeliveries: vi.fn(),
+    getMyAppBriefPreview: vi.fn(),
+    setMyAppBrief: vi.fn(),
   },
 }))
 
@@ -97,6 +99,15 @@ const appEnabled = {
   status: 'enabled', created_at: '2026-11-01T10:00:00Z',
 }
 
+// 简报预览脸（APP-M5-02）：绑定臂（channels + 无诊断）与未绑定臂
+// （诊断 + 无 channels）共用一份文本。
+const briefBound = {
+  app_id: appId, enabled: true, mode: 'daily',
+  since: '2026-12-05T01:00:00Z', until: '2026-12-06T01:00:00Z',
+  text: '[Herald 日报] app=订单服务通知 (' + appId + ')\n发送 5 ｜ 成功率 25.0%',
+  channels: ['email:alice@example.com'],
+}
+
 // 真实 Router 挂载：useParams 吃 :appId，返回列表按钮落到列表路由标记。
 function renderPage() {
   render(
@@ -122,6 +133,8 @@ describe('AppDetailPage', () => {
     apiMocks.getMyAppDeliveries.mockResolvedValue({
       data: { deliveries, total: deliveries.length, offset: 0, limit: 50 },
     })
+    apiMocks.getMyAppBriefPreview.mockResolvedValue({ data: briefBound })
+    apiMocks.setMyAppBrief.mockResolvedValue({ data: { app_id: appId, enabled: false } })
   })
 
   it('renders the 24h overview: KPI deltas, rate, trend, failure top and records', async () => {
@@ -268,5 +281,69 @@ describe('AppDetailPage', () => {
     renderPage()
     await user.click(await screen.findByText('返回列表'))
     expect(await screen.findByText('列表页标记')).toBeInTheDocument()
+  })
+
+  // APP-M5-02 briefing faces on the detail page.
+  it('renders the brief preview with bound channels and no diagnosis', async () => {
+    renderPage()
+    expect(await screen.findByText(/Herald 日报/)).toBeInTheDocument()
+    expect(screen.getByText('发送渠道：email:alice@example.com')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('diagnoses an unbound owner instead of listing channels', async () => {
+    apiMocks.getMyAppBriefPreview.mockResolvedValue({
+      // channels 缺省（omitempty 面）走 `?? []` 兜底臂。
+      data: { ...briefBound, enabled: false, channels: undefined, diagnosis: 'owner "alice" binds no notification channel' },
+    })
+    renderPage()
+    expect(await screen.findByText('owner "alice" binds no notification channel')).toBeInTheDocument()
+    expect(screen.queryByText(/发送渠道/)).not.toBeInTheDocument()
+  })
+
+  it('shows the loading arm while the preview has not landed', async () => {
+    apiMocks.getMyAppBriefPreview.mockReturnValue(new Promise(() => {}))
+    renderPage()
+    expect(await screen.findByText('加载中…')).toBeInTheDocument()
+    // The switch stays disabled until the face lands.
+    expect(screen.getByRole('switch')).toBeDisabled()
+  })
+
+  it('toggles the brief switch off through the api', async () => {
+    const okSpy = vi.spyOn(message, 'success').mockImplementation(() => '' as never)
+    renderPage()
+    const sw = await screen.findByRole('switch')
+    expect(sw).toBeEnabled()
+    await user.click(sw)
+    await waitFor(() => expect(apiMocks.setMyAppBrief).toHaveBeenCalledWith(appId, false))
+    await waitFor(() => expect(okSpy).toHaveBeenCalledWith('简报已关闭'))
+    okSpy.mockRestore()
+  })
+
+  it('toggles the brief switch on from a disabled face', async () => {
+    const okSpy = vi.spyOn(message, 'success').mockImplementation(() => '' as never)
+    apiMocks.getMyAppBriefPreview.mockResolvedValue({ data: { ...briefBound, enabled: false } })
+    renderPage()
+    await user.click(await screen.findByRole('switch'))
+    await waitFor(() => expect(apiMocks.setMyAppBrief).toHaveBeenCalledWith(appId, true))
+    await waitFor(() => expect(okSpy).toHaveBeenCalledWith('简报已开启'))
+    okSpy.mockRestore()
+  })
+
+  it('surfaces a message when the preview fails to load', async () => {
+    const errSpy = vi.spyOn(message, 'error').mockImplementation(() => '' as never)
+    apiMocks.getMyAppBriefPreview.mockRejectedValue(new Error('preview offline'))
+    renderPage()
+    await waitFor(() => expect(errSpy).toHaveBeenCalledWith('preview offline'))
+    errSpy.mockRestore()
+  })
+
+  it('surfaces a message when the toggle fails', async () => {
+    const errSpy = vi.spyOn(message, 'error').mockImplementation(() => '' as never)
+    apiMocks.setMyAppBrief.mockRejectedValue(new Error('toggle offline'))
+    renderPage()
+    await user.click(await screen.findByRole('switch'))
+    await waitFor(() => expect(errSpy).toHaveBeenCalledWith('toggle offline'))
+    errSpy.mockRestore()
   })
 })

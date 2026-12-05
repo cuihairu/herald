@@ -104,3 +104,20 @@ CREATE TABLE IF NOT EXISTS cleanup_state (
 	table_name  TEXT PRIMARY KEY,
 	last_run_at INTEGER NOT NULL
 );
+
+-- §5 简报发送台账（APP-M5-02）：one row per app×window delivery
+-- attempt; the (app_id, window_until) uniqueness is the send dedup —
+-- a repeated trigger lands on the existing row. Ages on window_until
+-- with the stats data it summarizes.
+CREATE TABLE IF NOT EXISTS app_briefs (
+	id           TEXT PRIMARY KEY,
+	app_id       TEXT NOT NULL,
+	window_until INTEGER NOT NULL,
+	mode         TEXT NOT NULL,
+	status       TEXT NOT NULL,
+	detail       TEXT,
+	sent_at      INTEGER NOT NULL,
+	UNIQUE (app_id, window_until)
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_briefs_until ON app_briefs(window_until);

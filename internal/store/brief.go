@@ -3,16 +3,17 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/cuihairu/herald/core/brief"
 )
 
-// APP-M5-01: the store half of the briefing engine (app-platform §5) —
-// the briefing targets, the per-window aggregation through the M4
+// APP-M5-01/02: the store half of the briefing engine (app-platform §5)
+// — the briefing targets, the per-window aggregation through the M4
 // stats faces, the failure ranking and the dedup-gated event count —
 // plus the collector adapter that hands the core/brief loop its
-// snapshots. Delivery addressing stays out of the store (APP-M5-02).
+// snapshots, the per-app switch and the send dedup ledger (APP-M5-02).
 
 // briefTopErrors caps the rendered failure ranking (§5.2 shows a short
 // list, not the full tail).
@@ -25,13 +26,16 @@ const briefTopErrors = 5
 const briefBucket = 24 * time.Hour
 
 // BriefApps lists the briefing targets: enabled apps with the per-app
-// switch on (§4 brief_enabled, default on). The bare boolean column is
-// a truthy WHERE in both dialects, so no TRUE/1 literal needs
-// translating. Stable app_id order keeps sends deterministic.
+// switch on (§4 brief_enabled, default on), joined to the owner's
+// username — the audience-registry key the sender resolves channels
+// through (APP-M5-02). The bare boolean column is a truthy WHERE in
+// both dialects, so no TRUE/1 literal needs translating. Stable app_id
+// order keeps sends deterministic.
 func (db *DB) BriefApps() ([]brief.AppRef, error) {
-	rows, err := db.query(`SELECT app_id, display_name FROM apps
-		WHERE status = 'enabled' AND brief_enabled
-		ORDER BY app_id`)
+	rows, err := db.query(`SELECT a.app_id, a.display_name, u.username FROM apps a
+		JOIN users u ON u.user_id = a.owner_user_id
+		WHERE a.status = 'enabled' AND a.brief_enabled
+		ORDER BY a.app_id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: brief apps: %w", err)
 	}
@@ -39,12 +43,81 @@ func (db *DB) BriefApps() ([]brief.AppRef, error) {
 	out := []brief.AppRef{}
 	for rows.Next() {
 		var a brief.AppRef
-		if err := rows.Scan(&a.AppID, &a.DisplayName); err != nil {
+		if err := rows.Scan(&a.AppID, &a.DisplayName, &a.Owner); err != nil {
 			return nil, fmt.Errorf("store: brief apps: %w", err)
 		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// AppBriefRef loads one app's briefing ref and its switch state — the
+// preview face must render for a brief-disabled app too (checking the
+// switch is how an owner decides to re-enable). ErrNotFound when the
+// id is unknown.
+func (db *DB) AppBriefRef(appID string) (brief.AppRef, bool, error) {
+	var a brief.AppRef
+	var on bool
+	err := db.queryRow(`SELECT a.app_id, a.display_name, u.username, a.brief_enabled FROM apps a
+		JOIN users u ON u.user_id = a.owner_user_id
+		WHERE a.app_id = ?`, appID).Scan(&a.AppID, &a.DisplayName, &a.Owner, &on)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return brief.AppRef{}, false, ErrNotFound
+		}
+		return brief.AppRef{}, false, fmt.Errorf("store: app brief ref: %w", err)
+	}
+	return a, on, nil
+}
+
+// SetAppBriefEnabled flips the per-app briefing switch (§5.3). The
+// engine picks the new value up on its next BriefApps pass — no runtime
+// registry rides along. ErrNotFound when the id is unknown.
+func (db *DB) SetAppBriefEnabled(appID string, on bool) error {
+	res, err := db.exec(`UPDATE apps SET brief_enabled = ? WHERE app_id = ?`, on, appID)
+	if err != nil {
+		return fmt.Errorf("store: set brief enabled: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set brief enabled: rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClaimAppBrief records one app×window delivery attempt and reports
+// whether this caller owns the window: the insert-or-ignore against the
+// (app_id, window_until) uniqueness is the send dedup ledger (APP-M5-02
+// — a repeated trigger, be it a second replica or a manual re-fire,
+// lands on the existing row and gets false). Status distinguishes an
+// actual send from a skipped one (owner unbound); detail carries the
+// skip diagnosis.
+func (db *DB) ClaimAppBrief(appID string, until time.Time, mode, status, detail string) (bool, error) {
+	id := appID + "@" + strconv.FormatInt(until.Unix(), 10)
+	var res sql.Result
+	var err error
+	if db.dialect == DialectPostgres {
+		res, err = db.exec(`INSERT INTO app_briefs
+			(id, app_id, window_until, mode, status, detail, sent_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+			id, appID, until.Unix(), mode, status, detail, time.Now().Unix())
+	} else {
+		res, err = db.exec(`INSERT OR IGNORE INTO app_briefs
+			(id, app_id, window_until, mode, status, detail, sent_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			id, appID, until.Unix(), mode, status, detail, time.Now().Unix())
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: claim brief: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: claim brief: rows affected: %w", err)
+	}
+	return n == 1, nil
 }
 
 // AppDeliveryErrorTop ranks the window's failure rows (failed+dead, §2)

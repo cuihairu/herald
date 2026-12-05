@@ -8,11 +8,13 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/cuihairu/herald/core/auth"
+	"github.com/cuihairu/herald/core/brief"
 	"github.com/cuihairu/herald/internal/appplatform"
 	"github.com/cuihairu/herald/internal/logger"
 	"github.com/cuihairu/herald/internal/store"
@@ -544,4 +546,147 @@ func (h *Handler) HandleConsoleUserApprove(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	h.respondJSON(w, &Response{Code: 0, Message: "ok"})
+}
+
+// APP-M5-02 briefing faces: the per-app switch and the render-only
+// preview, both behind the M2-03 console gate (owner or admin; a
+// foreign app id 404s like an unknown one).
+
+// consoleBriefToggle is the switch answer: the state the row now holds.
+type consoleBriefToggle struct {
+	AppID   string `json:"app_id"`
+	Enabled bool   `json:"enabled"`
+}
+
+// HandleConsoleAppBrief flips the per-app briefing switch
+// (POST /api/v1/console/apps/{id}/brief, body {"enabled":bool}). The
+// engine reads the column on its next BriefApps pass, so the switch
+// bites on the following cycle without a runtime registry.
+func (h *Handler) HandleConsoleAppBrief(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	if r.Method != http.MethodPost {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	appID := r.PathValue("id")
+	if _, ok := h.consoleAppForCaller(w, r, appID); !ok {
+		return
+	}
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enabled == nil {
+		h.respondError(w, http.StatusBadRequest, "enabled must be a boolean")
+		return
+	}
+	if err := h.consoleDB.SetAppBriefEnabled(appID, *body.Enabled); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "app not found: "+appID)
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to set brief switch")
+		return
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok",
+		Data: consoleBriefToggle{AppID: appID, Enabled: *body.Enabled}})
+}
+
+// consoleBriefFace is the preview answer: the rendered §5.2 block, the
+// window it covers (RFC3339 UTC), the owner's bound channels and —
+// when nothing is bound or the registry is not wired — the diagnosis.
+type consoleBriefFace struct {
+	AppID     string   `json:"app_id"`
+	Enabled   bool     `json:"enabled"`
+	Mode      string   `json:"mode"`
+	Since     string   `json:"since"`
+	Until     string   `json:"until"`
+	Text      string   `json:"text"`
+	Channels  []string `json:"channels"`
+	Diagnosis string   `json:"diagnosis,omitempty"`
+}
+
+// HandleConsoleAppBriefPreview renders the app's latest closed briefing
+// window without sending or claiming it (GET
+// /api/v1/console/apps/{id}/brief/preview). `mode` defaults to daily;
+// `time` is the schedule ("HH:MM", weekly also "Weekday HH:MM"), default
+// 09:00 in the stats zone. The owner's audience binding is resolved so
+// the answer diagnoses an unbound owner instead of a silent no-op.
+func (h *Handler) HandleConsoleAppBriefPreview(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	appID := r.PathValue("id")
+	if _, ok := h.consoleAppForCaller(w, r, appID); !ok {
+		return
+	}
+	ref, enabled, err := h.consoleDB.AppBriefRef(appID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			h.respondError(w, http.StatusNotFound, "app not found: "+appID)
+			return
+		}
+		h.respondError(w, http.StatusInternalServerError, "failed to load app")
+		return
+	}
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = string(brief.Daily)
+	}
+	clock := r.URL.Query().Get("time")
+	if clock == "" {
+		clock = "09:00"
+	}
+	loc := h.statsLoc
+	if loc == nil {
+		loc = time.UTC
+	}
+	var spec brief.Spec
+	switch mode {
+	case string(brief.Daily):
+		spec, err = brief.ParseDaily(clock, loc)
+	case string(brief.Weekly):
+		spec, err = brief.ParseWeekly(clock, loc)
+	default:
+		err = fmt.Errorf("unknown mode %q", mode)
+	}
+	if err != nil {
+		h.respondError(w, http.StatusBadRequest, "bad schedule: "+err.Error())
+		return
+	}
+	since, until := spec.Window(time.Now())
+	length := until.Sub(since)
+	prev := &brief.Window{Since: since.Add(-length), Until: since}
+	snap, err := (store.StoreCollector{DB: h.consoleDB}).Collect(ref, brief.Window{Since: since, Until: until}, prev)
+	if err != nil {
+		h.respondError(w, http.StatusInternalServerError, "failed to collect briefing")
+		return
+	}
+	snap.Mode = spec.Mode
+	face := consoleBriefFace{
+		AppID:   appID,
+		Enabled: enabled,
+		Mode:    mode,
+		Since:   since.UTC().Format(time.RFC3339),
+		Until:   until.UTC().Format(time.RFC3339),
+		Text:    brief.Render(snap, loc),
+	}
+	if h.audiencesManager == nil {
+		face.Diagnosis = "audience registry not wired"
+	} else if eps, ok := h.audiencesManager.ExpandUser(ref.Owner); ok && len(eps) > 0 {
+		face.Channels = make([]string, 0, len(eps))
+		for _, ep := range eps {
+			face.Channels = append(face.Channels, ep.Type+":"+ep.Target)
+		}
+	} else {
+		face.Diagnosis = fmt.Sprintf("owner %q binds no notification channel", ref.Owner)
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok", Data: face})
 }

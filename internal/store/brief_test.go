@@ -131,7 +131,10 @@ func TestBriefApps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("brief apps: %v", err)
 	}
-	want := []brief.AppRef{{AppID: "her_a", DisplayName: "订单服务"}, {AppID: "her_b", DisplayName: "备份服务"}}
+	want := []brief.AppRef{
+		{AppID: "her_a", DisplayName: "订单服务", Owner: "owner"},
+		{AppID: "her_b", DisplayName: "备份服务", Owner: "owner"},
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("targets: got %+v, want %+v", got, want)
 	}
@@ -159,7 +162,7 @@ func TestBriefAppsFaultArms(t *testing.T) {
 		t.Fatal("undecodable target row must surface")
 	}
 	// An iteration error after a good row surfaces through rows.Err.
-	db, _ = scriptDB(t, DialectSQLite, stepRowsNextErr([]driver.Value{"her_a", "订单服务"}, boom))
+	db, _ = scriptDB(t, DialectSQLite, stepRowsNextErr([]driver.Value{"her_a", "订单服务", "owner"}, boom))
 	if _, err := db.BriefApps(); !errors.Is(err, boom) {
 		t.Fatalf("iteration fault: %v", err)
 	}
@@ -336,7 +339,10 @@ func TestStoreCollectorFixedWindowBrief(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collector apps: %v", err)
 	}
-	if want := ([]brief.AppRef{{AppID: "her_a", DisplayName: "订单服务"}, {AppID: "her_empty", DisplayName: "空应用"}}); !reflect.DeepEqual(targets, want) {
+	if want := ([]brief.AppRef{
+		{AppID: "her_a", DisplayName: "订单服务", Owner: "owner"},
+		{AppID: "her_empty", DisplayName: "空应用", Owner: "owner"},
+	}); !reflect.DeepEqual(targets, want) {
 		t.Fatalf("collector targets: %+v", targets)
 	}
 
@@ -469,7 +475,7 @@ func TestPostgresBriefFaces(t *testing.T) {
 		t.Fatalf("OpenDialect(postgres): %v", err)
 	}
 	defer func() { _ = pg.Close() }()
-	if _, err := pg.sql.Exec(`TRUNCATE TABLE users, apps, app_events, app_deliveries CASCADE`); err != nil {
+	if _, err := pg.sql.Exec(`TRUNCATE TABLE users, apps, app_events, app_deliveries, app_briefs CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 
@@ -515,15 +521,214 @@ func TestPostgresBriefFaces(t *testing.T) {
 		t.Fatalf("suppressed differs: pg %d, sqlite %d", pgSup, sqlSup)
 	}
 
-	pgSnap, err := (StoreCollector{DB: pg}).Collect(brief.AppRef{AppID: "her_a", DisplayName: "订单服务"}, win, prev)
+	pgSnap, err := (StoreCollector{DB: pg}).Collect(brief.AppRef{AppID: "her_a", DisplayName: "订单服务", Owner: "owner"}, win, prev)
 	if err != nil {
 		t.Fatalf("pg collect: %v", err)
 	}
-	sqlSnap, err := (StoreCollector{DB: sqlite}).Collect(brief.AppRef{AppID: "her_a", DisplayName: "订单服务"}, win, prev)
+	sqlSnap, err := (StoreCollector{DB: sqlite}).Collect(brief.AppRef{AppID: "her_a", DisplayName: "订单服务", Owner: "owner"}, win, prev)
 	if err != nil {
 		t.Fatalf("sqlite collect: %v", err)
 	}
 	if !reflect.DeepEqual(pgSnap, sqlSnap) {
 		t.Fatalf("snapshots differ:\npg:     %+v\nsqlite: %+v", pgSnap, sqlSnap)
+	}
+
+	// APP-M5-02: the ledger claims identically across dialects — first
+	// claim true, duplicate false, and both sides see one row.
+	for _, db := range []*DB{pg, sqlite} {
+		claimed, err := db.ClaimAppBrief("her_a", win.Until, "daily", "sent", "")
+		if err != nil || !claimed {
+			t.Fatalf("%s first claim: %v %v", db.dialect, claimed, err)
+		}
+		claimed, err = db.ClaimAppBrief("her_a", win.Until, "daily", "sent", "")
+		if err != nil || claimed {
+			t.Fatalf("%s duplicate claim: %v %v", db.dialect, claimed, err)
+		}
+	}
+	pgRef, pgOn, err := pg.AppBriefRef("her_a")
+	if err != nil {
+		t.Fatalf("pg brief ref: %v", err)
+	}
+	sqlRef, sqlOn, err := sqlite.AppBriefRef("her_a")
+	if err != nil {
+		t.Fatalf("sqlite brief ref: %v", err)
+	}
+	if pgRef != sqlRef || pgOn != sqlOn {
+		t.Fatalf("brief refs differ:\npg:     %+v %v\nsqlite: %+v %v", pgRef, pgOn, sqlRef, sqlOn)
+	}
+}
+
+// APP-M5-02: the single-app briefing ref carries the owner username and
+// the switch state regardless of the switch — the preview face renders
+// for a disabled app too. SetAppBriefEnabled flips the column the
+// engine's BriefApps pass reads.
+func TestAppBriefRefAndSwitch(t *testing.T) {
+	db := newEventsDB(t)
+	insertBriefUser(t, db)
+	insertBriefApp(t, db, "her_a", "订单服务", "enabled", true)
+
+	ref, on, err := db.AppBriefRef("her_a")
+	if err != nil {
+		t.Fatalf("brief ref: %v", err)
+	}
+	if ref.AppID != "her_a" || ref.DisplayName != "订单服务" || ref.Owner != "owner" || !on {
+		t.Fatalf("ref: %+v on=%v", ref, on)
+	}
+
+	if err := db.SetAppBriefEnabled("her_a", false); err != nil {
+		t.Fatalf("toggle off: %v", err)
+	}
+	apps, err := db.BriefApps()
+	if err != nil || len(apps) != 0 {
+		t.Fatalf("apps after off: %+v %v", apps, err)
+	}
+	if _, on, err := db.AppBriefRef("her_a"); err != nil || on {
+		t.Fatalf("ref after off: on=%v %v", on, err)
+	}
+
+	if err := db.SetAppBriefEnabled("her_a", true); err != nil {
+		t.Fatalf("toggle on: %v", err)
+	}
+	if apps, err := db.BriefApps(); err != nil || len(apps) != 1 {
+		t.Fatalf("apps after on: %+v %v", apps, err)
+	}
+
+	if _, _, err := db.AppBriefRef("her_none"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown ref: %v", err)
+	}
+	if err := db.SetAppBriefEnabled("her_none", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown toggle: %v", err)
+	}
+}
+
+func TestAppBriefRefFaultArms(t *testing.T) {
+	boom := errors.New("storage offline")
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom))
+	if _, _, err := db.AppBriefRef("her_a"); !errors.Is(err, boom) {
+		t.Fatalf("query fault: %v", err)
+	}
+	// An empty result set is the unknown-id arm, not a storage fault.
+	db, _ = scriptDB(t, DialectSQLite, stepRows())
+	if _, _, err := db.AppBriefRef("her_a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty result: %v", err)
+	}
+	// A row that cannot scan surfaces as an error.
+	db, _ = scriptDB(t, DialectSQLite, stepRows([]driver.Value{"her_a", "订单服务"}))
+	if _, _, err := db.AppBriefRef("her_a"); err == nil {
+		t.Fatal("undecodable row must surface")
+	}
+}
+
+func TestSetAppBriefEnabledFaultArms(t *testing.T) {
+	boom := errors.New("storage offline")
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom))
+	if err := db.SetAppBriefEnabled("her_a", true); !errors.Is(err, boom) {
+		t.Fatalf("exec fault: %v", err)
+	}
+	// A row-count report failure surfaces too — the switch state must
+	// never be guessed.
+	db, _ = scriptDB(t, DialectSQLite, stepResultErr(boom))
+	if err := db.SetAppBriefEnabled("her_a", true); !errors.Is(err, boom) {
+		t.Fatalf("rows-affected fault: %v", err)
+	}
+}
+
+// APP-M5-02: the send dedup ledger. The first claim owns the window,
+// every later claim of the same app×window lands on the existing row
+// and gets false; skipped claims carry the diagnosis in detail.
+func TestClaimAppBrief(t *testing.T) {
+	db := newEventsDB(t)
+	until := briefAt(6, 9, 0)
+	claimed, err := db.ClaimAppBrief("her_a", until, "daily", "sent", "")
+	if err != nil || !claimed {
+		t.Fatalf("first claim: %v %v", claimed, err)
+	}
+	claimed, err = db.ClaimAppBrief("her_a", until, "daily", "sent", "")
+	if err != nil || claimed {
+		t.Fatalf("duplicate claim: %v %v", claimed, err)
+	}
+	// A different window is its own row.
+	if claimed, err := db.ClaimAppBrief("her_a", briefAt(13, 9, 0), "weekly", "skipped", "owner unbound"); err != nil || !claimed {
+		t.Fatalf("second window claim: %v %v", claimed, err)
+	}
+	var mode, status, detail string
+	if err := db.queryRow(`SELECT mode, status, detail FROM app_briefs WHERE app_id = ? AND window_until = ?`,
+		"her_a", briefAt(13, 9, 0).Unix()).Scan(&mode, &status, &detail); err != nil {
+		t.Fatalf("read skipped row: %v", err)
+	}
+	if mode != "weekly" || status != "skipped" || detail != "owner unbound" {
+		t.Fatalf("skipped row: %s %s %s", mode, status, detail)
+	}
+	if n := len(briefAppsRows(t, db)); n != 2 {
+		t.Fatalf("ledger rows: %d", n)
+	}
+}
+
+func briefAppsRows(t *testing.T, db *DB) [][]string {
+	t.Helper()
+	rows, err := db.query(`SELECT app_id, status FROM app_briefs ORDER BY window_until`)
+	if err != nil {
+		t.Fatalf("list ledger: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out [][]string
+	for rows.Next() {
+		var id, status string
+		if err := rows.Scan(&id, &status); err != nil {
+			t.Fatalf("scan ledger: %v", err)
+		}
+		out = append(out, []string{id, status})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("ledger rows: %v", err)
+	}
+	return out
+}
+
+func TestClaimAppBriefFaultArms(t *testing.T) {
+	boom := errors.New("storage offline")
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom))
+	if _, err := db.ClaimAppBrief("her_a", time.Unix(1764900000, 0), "daily", "sent", ""); !errors.Is(err, boom) {
+		t.Fatalf("exec fault: %v", err)
+	}
+	db, _ = scriptDB(t, DialectSQLite, stepResultErr(boom))
+	if _, err := db.ClaimAppBrief("her_a", time.Unix(1764900000, 0), "daily", "sent", ""); !errors.Is(err, boom) {
+		t.Fatalf("rows-affected fault: %v", err)
+	}
+	// The postgres branch runs the same claim through the placeholder
+	// rewrite: one inserted row answers true.
+	pg, _ := scriptDB(t, DialectPostgres, scriptedStep{resultRows: 1})
+	if claimed, err := pg.ClaimAppBrief("her_a", time.Unix(1764900000, 0), "daily", "sent", ""); err != nil || !claimed {
+		t.Fatalf("pg claim: %v %v", claimed, err)
+	}
+	// Zero rows means another trigger owns the window.
+	pg, _ = scriptDB(t, DialectPostgres, scriptedStep{})
+	if claimed, err := pg.ClaimAppBrief("her_a", time.Unix(1764900000, 0), "daily", "sent", ""); err != nil || claimed {
+		t.Fatalf("pg duplicate: %v %v", claimed, err)
+	}
+}
+
+// The ledger ages on window_until with the stats it summarizes: a
+// window that closed past the horizon goes, the fresh one stays.
+func TestBriefLedgerAgesWithHistory(t *testing.T) {
+	db := newEventsDB(t)
+	insertBriefUser(t, db)
+	insertBriefApp(t, db, "her_a", "订单服务", "enabled", true)
+	stale := time.Now().Add(-8 * 24 * time.Hour)
+	if claimed, err := db.ClaimAppBrief("her_a", stale, "daily", "sent", ""); err != nil || !claimed {
+		t.Fatalf("stale claim: %v %v", claimed, err)
+	}
+	if claimed, err := db.ClaimAppBrief("her_a", time.Now(), "daily", "sent", ""); err != nil || !claimed {
+		t.Fatalf("fresh claim: %v %v", claimed, err)
+	}
+	stats, err := db.CleanupExpiredHistory(7)
+	if err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if stats.Briefs != 1 {
+		t.Fatalf("briefs reaped: %d", stats.Briefs)
+	}
+	if rows := briefAppsRows(t, db); len(rows) != 1 || rows[0][1] != "sent" {
+		t.Fatalf("remaining rows: %+v", rows)
 	}
 }

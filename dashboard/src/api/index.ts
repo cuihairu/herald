@@ -90,4 +90,9 @@ export const heraldApi = {
     api.get(`/console/apps/${id}/stats`, { params: { window } }) as any,
   getMyAppDeliveries: (id: string, params?: any) =>
     api.get(`/console/apps/${id}/deliveries`, { params }) as any,
+  // 简报开关与预览（owner 隔离脸；APP-M5-02）
+  setMyAppBrief: (id: string, enabled: boolean) =>
+    api.post(`/console/apps/${id}/brief`, { enabled }) as any,
+  getMyAppBriefPreview: (id: string) =>
+    api.get(`/console/apps/${id}/brief/preview`) as any,
 }
