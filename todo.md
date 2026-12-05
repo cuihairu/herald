@@ -33,11 +33,11 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 
 [App 平台设计](docs/design/app-platform.md)保留设计背景。本节记录最新实施顺序和验收条件。沿用已有 M 编号与提交记录，逐项实现、验证和提交。
 
-先完成 M1 生产接线和 M2 授权与最小凭证界面，再依次交付 M3 投递历史、M4 统计和 M5 简报。移动端先完成 M7 服务契约和 M8 Android 验证，再扩展 iOS 和鸿蒙。M6 根据具体的集成需求另行启动。
+先完成 M1 生产接线、独立 App API 与限流，以及 M2 授权与最小凭证界面，再交付 M3 投递历史、M4 统计和 M5 简报。独立域名可以先转发到单 API 实例，生产扩到多副本前完成 APP-M1-11 和 APP-M3-06。移动端先完成 M7 服务契约和 M8 Android 验证，再扩展 iOS 和鸿蒙。M6 根据具体的集成需求另行启动。
 
 首版主流程为「创建应用 → 一次性取得凭证 → 发出第一条通知 → 查到各渠道结果」。开放自助接入前，M1–M2 必须通过真实服务进程的验收。
 
-### M1 凭证底座与生产运行验收
+### M1 凭证底座、独立 App API 与生产运行验收
 
 - [x] APP-M1-01 [P0] store.Open 加 dialect 接缝：OpenDialect(dialect, dsn) + pgx/v5(stdlib) 依赖 + ParseDialect 校验（`0f4645d`；internal/store 全绿 + core/auth 绿；internal/store/dialect.go:53 OpenDialect / dialect_test.go 5 例：解析/双路径 parity/空DSN/未知驱动/未知方言；迁移文件拆分随 M1-02 落——本项只做接缝与二参化，M1-02 承接迁移拆分）
 - [x] APP-M1-02 [P0] 双库六表迁移：users/apps/app_secrets/app_events/app_deliveries/cleanup_state（DDL 按 design §3.2；sqlite 版 BOOLEAN↔INTEGER/JSONB↔TEXT 对齐）；docker compose 起 postgres 15 跑迁移 + sqlite 跑迁移双双 EXIT 0（`3be73e8`；internal/store/migrations.go runMigrations(d, ex) 按 Dialect 选 go:embed 脚本，存量 api_keys/user_credentials 两库皆有且语义不变；migrations_sqlite.sql BOOLEAN→INTEGER/JSONB→TEXT；migrations_postgres.sql BOOLEAN+JSONB+ON DELETE CASCADE；dialect_postgres_test.go TestPostgresMigrations 真机跑通：information_schema 八表齐（六平台表+两存量表）+ user→app→secret→event→delivery→cleanup_state 六行写读回验证 BOOLEAN/JSONB 映射，DSN 不可达运行时 t.Skip；deploy/postgres-compose.yml postgres:15-alpine:5433 隐藏卷 ./.pgdata（git-ignored 且被 go ./... 跳过）；本机四命令全绿：compose up→TestPostgres PASS 0.11s / sqlite ./internal/store -count=1 ok 0.400s / go build ./... BUILD_OK / go vet OK）
@@ -45,8 +45,11 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 - [x] APP-M1-04 [P1] app_secrets 双 key 轮换 API（≤2 active）：create/rotate/revoke + 吊销即时生效（实时读）；单测：轮换后旧 key 仍认证、吊销后立即 401（`7051e66`；internal/store/apps_secrets.go：CreateAppSecret/RotateAppSecret 同一事务内「查 app 存在→数 active→限额 2→插入」（sqlite 兜底不强制 FK 故自查存在），出生 key 占 slot1、rotate 出 slot2 旧 key 保持认证（Novu 零停机两步：mint→确认后 revoke）；RevokeAppSecret 即时生效且重复/未知吊销=ErrNotFound；VerifyAppSecret 纯实时读无缓存（吊销后下一次校验即 false=API 层 401 的来源）+ 回写 last_used_at + 失败关闭；ListAppSecrets 脱敏视图（scopes 解析、revoked_at/last_used_at 可空）；apps_secrets_test.go 8 例：rotate 后新旧双认证、吊销即时咬合、限额拒绝且 revoke 后重开、未知 app/id 统一负响应、last_used_at 回写；包内 40 例全绿 + build/vet 绿）
 - [x] APP-M1-05 [P1] apps.Registry 运行期写入面 AddApp/AddToken/RevokeToken/DisableApp（RWMutex 纪律）+ config seed ∪ DB 合并加载（config 优先，DB 拒绝重名）；测试：并发读写 race（`c3289fe`；core/apps/runtime.go 四原语：AddApp（名字校验+拒绝重名 ErrAppExists+跨 app 哈希复用拒绝 ErrTokenReuse，允许无令牌）、AddToken（未知 app=ErrUnknownApp）、RevokeToken（幂等 no-op，store 为真源）、DisableApp（保持 Exists/Names 可见仅 Authenticate 拒绝）；Token 加 Hashed 位——运行期凭证只持 sha256 hex（store 无明文可给），ScopesFor 分支常时比较 digest（plain 侧 constantTimeEqual 双哈希不变）；internal/store：RuntimeApps 喂 face（app+active secrets、disabled 打标、孤儿 secret 行报错拒载）+ DisableApp/EnableApp 状态翻转 + VerifyAppSecret JOIN apps.status 使 disabled app 失败关闭；internal/appplatform（新包，保 core/apps 不依赖 store）：Load 做 seed∪DB 合并，config 撞名时 DB 行跳过并上报 Skipped 不致命；测试：core/apps runtime 6 例含 4 读者×8 app 并发读写 -race 绿，loader 4 例（合并/撞名跳过/disabled/空库），store feed 3 例；core/...+internal/... 全 ok + build/vet 绿；serve 装配留待 M1-06 console CRUD 一起接）
 - [x] APP-M1-06 [P1] /api/v1/console/apps CRUD（管理面鉴权）+ admin_username 复用校验；集成测试走 pg 实例（`a4759b4`；api/handler_console.go 七路由（POST/GET collection、GET {id}、POST {id}/secrets 轮换、DELETE {id}/secrets/{sid} 吊销、POST disable|enable）全挂 withAuth 仪表盘门（per-owner 隔离按台账归 M2-03），store 未装配=503；创建走 store.EnsureAdminUser 复用校验：owner 必须是既有仪表盘凭据（user_credentials），镜像进 users 表使 PG FK 成立，未知用户名=422，明文 secret 仅创建响应一次；轮换 409=双 key 上限、吊销即时生效（VerifyAppSecret 实时读）；store.ConsoleApps 列表带统计摘要（active_secrets/deliveries/events 关联子查询计数，双方言）+ DisableApp/EnableApp；**方言占位符归一化落地（此前 M1-02/M1-04 两次记名的欠账）**：DB 携带 dialect，exec/query/queryRow+tx 变体在 postgres 侧把 ？ 重写为 $n（本包查询字面量无问号，线性扫描精确），存量 api_keys/user_credentials CRUD 一并覆盖；serve.go 启动时 credStore 存在则 appplatform.Load 把 DB app 折入 registry（config 撞名跳过+日志）；测试：handler CRUD sqlite 4 例、store console/stats 2 例、PG 集成 1 例（HTTP 创建、轮换、吊销、禁用；测试显式调用 loader 和 Registry 更新，DSN 不可达时跳过）；build/vet 绿，api+internal+core/apps+cmd/heraldd 全 ok）
-- [ ] APP-M1-07 [P0] 将 `store.dialect`、`store.dsn` 接入 `heraldd serve`。用正式二进制连接 PostgreSQL，验证迁移和应用管理，重启后凭证及应用状态保留。回归既有 SQLite `auth.store_path` 配置。
+- [x] APP-M1-07 [P0] 将 `store.dialect`、`store.dsn` 接入 `heraldd serve`。用正式二进制连接 PostgreSQL，验证迁移和应用管理，重启后凭证及应用状态保留。回归既有 SQLite `auth.store_path` 配置。（`6671c77`；config：StoreConfig{dialect,dsn,max_open_conns}+Validate（未知方言/postgres 无 dsn/负池拒绝）+DSN expandEnv；serve.go 开库 switch——store.dsn 设置即进程唯一库（ParseDialect+OpenDialect+SetMaxOpenConns，SetPasswordStore/SetAPIKeyHashes，下游 SetRegistration/persister/appplatform.Load/api Config 全自动跟随），auth.store_path 降为 dsn 未设时的 sqlite 遗留回退，双设时 dsn 赢并 Warn；**附带修账号面重启持久化三坑**：①config 管理员启动镜像 SeedAdminPasswordStore（库无行才写，轮换过的哈希不被动；EnsureAdminUser 不再 422）②登录/轮换 store 回退 authenticateStoreUser（内存拒绝→user_credentials 哈希+users 行验证，角色 user；注册用户重启后可登录可轮换）③/me 未命中内存按 users 行三分（active 回 claims/pending+disabled 403 同登录门/无行保 404 契约）；core/user 导出 PasswordHash/VerifyPassword，UserStore 接口加 UserIDByUsername；测试：config 6 例、core/auth 重启回退/门/种子 3 例、cmd/heraldd TestServeCmdStoreDSNSqlite（dsn 即 sqlite 路径+key 重启存续）+TestServeCmdStoreDSNPostgres（PG 真跑：注册/铸 key/控制台建 app→SIGTERM 重启→全部保留，TRUNCATE 清场重跑确定）；全量门禁 core/...+config+api+internal/...+cmd/heraldd 全 ok、build/vet 绿；**真二进制验收** /tmp/m107-evidence.txt：PG 腿注册 status active、admin 登录、wm_ key 铸造、console her_ app 建立后完整重启——注册用户登录/key 认证 count1/app 列表 count1 全保留；sqlite store_path 回归腿 4096B 落盘+key 重启存续；双设腿 store_path ignored 警告出现且败方文件未创建）
 - [ ] APP-M1-08 [P0] 将 Console 凭证和应用状态变更接入实际 App API 鉴权。用运行中的服务验证新凭证可立即发送并查询投递结果、轮换期间双 key 有效、吊销后立即拒绝、禁用与恢复即时生效。测试由 HTTP 驱动，覆盖 PostgreSQL 并发轮换最多两把 active key、重启后结果一致及配置种子 App 兼容。
+- [ ] APP-M1-09 [P0] 为 App API 配置独立域名及 APISIX 入口。使用显式路由清单、TLS 与基本入口限流，保持现有路径和 SDK base URL 用法。验证 App 路由可访问，管理面、登录注册和 Worker 控制路由留在各自入口，后端仅供预期的内部流量访问。部署约定见[设计 §2.4](docs/design/app-platform.md#24-独立-app-api-与水平扩展)。
+- [ ] APP-M1-10 [P0] 在 Herald 鉴权成功后用 Redis 按 AppID 和操作组限速，支持默认配额与单 App 覆盖。验证触发路由共用桶、查询与配置配额独立、两把轮换凭证共用桶、鉴权失败不扣 App 配额、超限 `429` 带 `Retry-After` 及 Redis 故障返回 `503` 并可观测。
+- [ ] APP-M1-11 [P0，多副本前置] 拆分 API、Console、Worker 和定时任务的运行职责，保留单进程部署。对开放路由使用共享队列、状态存储或统一编排。用两个 API 副本验证 App 配额全局一致且跨 App 隔离、创建与吊销即时生效、同一事件跨副本重试不会重复入队，并覆盖入队失败后重试与副本重启。
 
 ### M2 注册、授权与最小自助界面
 
@@ -63,6 +66,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 - [ ] APP-M3-02 [P0] 为事件与投递实现 7 天到期清理。PostgreSQL 先按索引选取有界批次再删除，SQLite 保持相同保留语义。验证过期边界、批次中断后可重跑和延迟写入的过期记录可清理。
 - [ ] APP-M3-03 [P1] App deliveries 合并数据库与内存热窗，按任务 ID 去重，取最新状态，按 `updated_at` 与任务 ID 稳定排序。验证过滤、跨页和重启后的可查询性，维持既有 API 契约。
 - [ ] APP-M3-04 [P1] Console 提供按 owner 授权的投递列表与详情，支持按状态、渠道、品类、时间和事件标识筛选，可定位终态、重试次数与失败原因。验证跨 owner 访问被拒绝。
+- [ ] APP-M3-06 [P0，多副本前置] 在独立 Worker 中接通共享投递历史，依赖 APP-M3-03 与 APP-M1-11 的运行角色和共享状态。通过 APISIX 和两个 API 副本测试触发、Worker 投递、跨副本查询终态，以及 API 副本重启后的可查询性。覆盖查询鉴权与跨 App 隔离。
 
 ### M4 统计与失败钻取
 
@@ -97,6 +101,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 ### 验收基线
 
 - 后端逐项运行行为测试和 `go test ./...`。PostgreSQL 相关验收使用真实实例；M1–M2 开放自助接入前，以实际 `heraldd serve` 的 HTTP 链路和结果为准，测试因数据库不可达而跳过时保留待验收状态。
+- 多副本验收通过 APISIX 域名覆盖两个 API 副本和独立 Worker，使用共享的 PostgreSQL 与 Redis。验收记录要能确认请求命中了不同 API 副本。
 - 前端执行类型检查、Vitest 和构建。走查「创建 → 复制一次性凭证 → 示例发送」，以及「统计 → 失败记录」两条路径。
 - Android 和鸿蒙保留模拟器测试，iOS 本地真机验收。推送接收和跳转留存实际支持的设备或平台环境验证记录。
 
