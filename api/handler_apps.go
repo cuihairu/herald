@@ -5,17 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/cuihairu/herald/core/appratelimit"
 	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/dedup"
 	"github.com/cuihairu/herald/core/deliverystore"
 	"github.com/cuihairu/herald/core/service"
 	"github.com/cuihairu/herald/core/template"
+	"github.com/cuihairu/herald/internal/logger"
 )
 
 // The §13.1 集成者接入面. App routes authenticate with the namespace's
@@ -51,6 +54,37 @@ func (s *Server) withAppScope(w http.ResponseWriter, r *http.Request, scope apps
 	}
 	if !scopes.Allows(scope) {
 		s.handler.respondError(w, http.StatusForbidden, "token lacks "+string(scope)+" scope")
+		return false
+	}
+	// Only an admitted request spends quota: authentication and scope
+	// refusals leave the app's budget untouched, so a wrong secret cannot
+	// starve the legitimate traffic. The operation group is the scope the
+	// route enforces — both trigger routes (dispatch and external events)
+	// therefore share one bucket.
+	if s.appLimit != nil && !s.appLimitAllow(w, r, r.PathValue("app"), appratelimit.Group(scope)) {
+		return false
+	}
+	return true
+}
+
+// appLimitAllow asks the quota backend for one request of the app's
+// operation group. A refusal is a 429 carrying the window's remaining
+// life as Retry-After; a backend that cannot answer is a 503 with the
+// failure logged, never a guessed allow.
+func (s *Server) appLimitAllow(w http.ResponseWriter, r *http.Request, app string, g appratelimit.Group) bool {
+	allowed, retryAfter, err := s.appLimit.Allow(r.Context(), app, g)
+	switch {
+	case err != nil:
+		logger.Warn("app rate limiter unavailable", "app", app, "group", g, "error", err)
+		s.handler.respondError(w, http.StatusServiceUnavailable, "rate limiter unavailable")
+		return false
+	case !allowed:
+		wait := int(math.Ceil(retryAfter.Seconds()))
+		if wait < 1 {
+			wait = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		s.handler.respondError(w, http.StatusTooManyRequests, "app rate limit exceeded for "+string(g)+" operations")
 		return false
 	}
 	return true

@@ -10,6 +10,7 @@ import (
 
 	"github.com/cuihairu/herald/core"
 	"github.com/cuihairu/herald/core/ack"
+	"github.com/cuihairu/herald/core/appratelimit"
 	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/audit"
@@ -44,6 +45,9 @@ type Server struct {
 	// apps is the §13.1 integration-namespace registry; nil keeps the
 	// whole app face 404 (not configured = closed).
 	apps *apps.Registry
+	// appLimit is the APP-M1-10 per-app quota over Redis; nil leaves the
+	// face unthrottled (not configured = unthrottled, not "closed").
+	appLimit appratelimit.Limiter
 	// notificationSvc is kept for the digest flush face: the §10 flip
 	// loop calls back through FlushDigestBatch per flipped window.
 	notificationSvc *service.NotificationService
@@ -136,6 +140,9 @@ type Config struct {
 	// Apps seeds the §13.1 集成者接入面 (namespaced app tokens with
 	// 分级权限). nil keeps every /api/v1/apps/** endpoint 404.
 	Apps *apps.Registry
+	// AppRateLimit is the APP-M1-10 per-app quota backend. nil leaves the
+	// app face unthrottled.
+	AppRateLimit appratelimit.Limiter
 	// Filter is the 关系矩阵×联系面绑定 intersection for the §13.3
 	// dispatch face's three-way channel match. nil keeps dispatch's
 	// relation half open (matching then keys on intensity only).
@@ -259,6 +266,7 @@ func NewServer(config *Config) *Server {
 		handler:             handler,
 		auth:                config.Auth,
 		apps:                config.Apps,
+		appLimit:            config.AppRateLimit,
 		delivery:            config.Delivery,
 		filter:              config.Filter,
 		audit:               config.Audit,
