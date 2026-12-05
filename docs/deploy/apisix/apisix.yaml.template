@@ -1,0 +1,66 @@
+# APISIX standalone route configuration for a herald serve deployment on
+# its own domain (APP-M1-09). This file is a template: render it, never
+# hand-edit the generated copy.
+#
+#   go run ./tools/apisixgen -config config.yaml -out apisix.yaml -routes routes.md
+#
+# Without -out the tool only renders in memory and prints the generated
+# gateway route table — the local smoke, no APISIX required.
+#
+# Placeholders (substituted from herald's config.yaml):
+#   {{HERALD_UPSTREAM}}           herald serve as host:port, from server.addr
+#                                 (a bare ":8080" renders as 127.0.0.1:8080)
+#   {{HERALD_SERVER_NAME_HOSTS}}  this whole line becomes the hosts block
+#                                 derived from server.public_base_url; it
+#                                 disappears when no public base is set
+#                                 (the routes then match any Host header)
+#
+# Load with APISIX >= 3.x standalone mode
+# (deployment: {role: data_plane, config_provider: yaml}); re-check the
+# route and upstream schema against your deployed APISIX version before
+# production use.
+#
+# Intentionally NOT routed here: the websocket management channel
+# (websocket.addr, default :8081) is the worker control plane. It must
+# stay off the public domain — bind it to loopback or a management
+# network and set websocket.auth_token (config validation enforces both).
+routes:
+  # REST + App API: dashboard face (auth), admin face, app token face
+  # (dispatch/events, per-app quotas), auth endpoints, and the app
+  # callback entry points.
+  #
+  # Rate-limit passthrough (APP-M1-10): herald itself answers the app
+  # face with 429 + Retry-After when an app exceeds its quota and 503
+  # when the quota backend is unreachable. APISIX forwards the upstream
+  # status line and headers untouched, so the SDK contract survives the
+  # gateway. Do not attach limit-count / limit-req to this route unless
+  # you accept the gateway's own 429 body replacing herald's contract on
+  # those responses.
+  - id: herald-api-v1
+    uri: /api/v1/*
+{{HERALD_SERVER_NAME_HOSTS}}
+    upstream:
+      nodes:
+        "{{HERALD_UPSTREAM}}": 1
+      type: roundrobin
+      timeout:
+        connect: 5s
+        read: 60s
+        send: 60s
+
+  # RSS pull channel (public feeds plus private token feeds). Private
+  # feed URLs embed their token in the path — the /feeds prefix is
+  # public at the gateway on purpose; per-pull authorization happens
+  # inside herald.
+  - id: herald-feeds
+    uri: /feeds/*
+{{HERALD_SERVER_NAME_HOSTS}}
+    upstream:
+      nodes:
+        "{{HERALD_UPSTREAM}}": 1
+      type: roundrobin
+      timeout:
+        connect: 5s
+        read: 60s
+        send: 60s
+#ENDPOINT
