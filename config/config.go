@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -219,10 +220,19 @@ type RulesStateConfig struct {
 
 // ServerConfig is the server configuration
 type ServerConfig struct {
+	// Addr is the bind address herald serves on (the gateway upstream
+	// behind a reverse proxy). Defaults to ":8080".
 	Addr                string           `yaml:"addr"`
 	Timeout             time.Duration    `yaml:"timeout"`
 	MaxRequestBodyBytes int64            `yaml:"max_request_body_bytes"`
 	RequestBodyLimits   map[string]int64 `yaml:"request_body_limits"`
+	// PublicBaseURL is the externally reachable base URL clients use —
+	// "https://notify.example.com" when serve sits behind an API gateway
+	// on its own domain. Empty (the default) keeps every public URL
+	// relative, exactly as before the field existed. It feeds the
+	// absolute feed addresses the dashboard copies and the RSS channel
+	// link; herald never binds or advertises it on its own.
+	PublicBaseURL string `yaml:"public_base_url"`
 }
 
 // WebSocketConfig is the websocket worker server configuration
@@ -631,6 +641,9 @@ func (c *Config) ExpandEnv() {
 		c.Auth.APIKeys = keys
 	}
 	c.Auth.SecretKey = expandEnv(c.Auth.SecretKey)
+	// The public base URL may name the gateway host through the
+	// environment like every other deployment-specific address.
+	c.Server.PublicBaseURL = expandEnv(c.Server.PublicBaseURL)
 	for username, password := range c.Auth.AdminUser {
 		c.Auth.AdminUser[username] = expandEnv(password)
 	}
@@ -692,6 +705,17 @@ func (c *Config) ChannelRoutes() map[string][]string {
 func (c *Config) Validate() error {
 	if c.Server.Addr == "" {
 		return fmt.Errorf("server addr is required")
+	}
+	// server.public_base_url (APP-M1-09): when set it must be a bare
+	// absolute http(s) origin — the gateway front of this instance. Feed
+	// URLs are built by appending fixed paths to it, so a path, query,
+	// fragment or userinfo would corrupt those joins; an unresolved "$VAR"
+	// would publish a literal placeholder as the public host.
+	if unresolvedEnv(c.Server.PublicBaseURL) {
+		return fmt.Errorf("server.public_base_url %q is an unresolved environment reference; set the variable or configure a literal URL", c.Server.PublicBaseURL)
+	}
+	if err := validatePublicBaseURL(c.Server.PublicBaseURL); err != nil {
+		return err
 	}
 	if c.Auth.Enabled && len(c.Auth.APIKeys) == 0 && len(c.Auth.AdminUser) == 0 {
 		return fmt.Errorf("auth enabled but no api_keys or admin_user configured")
@@ -847,4 +871,35 @@ func isLoopbackBind(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// validatePublicBaseURL accepts only a bare absolute http(s) origin —
+// scheme://host[:port] with an optional trailing slash. Every consumer
+// appends fixed paths ("/feeds/<name>.xml") to build public URLs, so
+// anything beyond the origin is configuration drift that would leak into
+// every generated address. Empty stays valid: the field is off by default.
+func validatePublicBaseURL(s string) error {
+	if s == "" {
+		return nil
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return fmt.Errorf("server.public_base_url %q is not a valid URL: %v", s, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("server.public_base_url %q must be an absolute http(s) URL", s)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("server.public_base_url %q must name a host", s)
+	}
+	if u.User != nil {
+		return fmt.Errorf("server.public_base_url %q must not carry userinfo", s)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("server.public_base_url %q must be the bare origin without a path; consumers append fixed paths", s)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("server.public_base_url %q must be the bare origin without a query or fragment", s)
+	}
+	return nil
 }
