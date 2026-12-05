@@ -97,3 +97,44 @@ func TestHandleFeedsIndexWithoutStoreIs503(t *testing.T) {
 		t.Fatalf("expected 503 without the feeds store, got %d\n%s", code, body)
 	}
 }
+
+// APP-M1-09: with server.public_base_url configured, the feed addresses
+// the dashboard copies are absolute gateway URLs — the reader subscribes
+// through the public domain, not the internal bind address.
+func TestHandleFeedsIndexUsesPublicBaseURL(t *testing.T) {
+	base := time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC)
+	var aliceToken string
+	env := feedTestEnv(t, func(store *feeds.Store, surfaces *audience.SurfaceRegistry, relations *audience.Registry) {
+		_ = store.Add(feeds.Item{ID: "pub-1", Category: "alerts", Title: "公开告警", PublishedAt: base})
+		if err := relations.Subscribe(audience.Relation{AudienceID: "alice", Category: "alerts", Channel: "rss", Source: "test", Type: audience.RelationSubscription}); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := surfaces.RSSToken("alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliceToken = tok
+	}, func(cfg *Config) {
+		cfg.PublicBaseURL = "https://notify.example.com/"
+	})
+
+	code, resp := env.do(t, http.MethodGet, "/api/v1/feeds", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/feeds = %d\n%s", code, resp)
+	}
+	body := dataOf(t, resp)
+
+	public := body["public"].([]any)
+	if len(public) != 1 || public[0].(map[string]any)["url"] != "https://notify.example.com/feeds/alerts.xml" {
+		t.Fatalf("expected absolute public feed URL, got %v", body)
+	}
+
+	private := body["private"].([]any)
+	if len(private) != 1 {
+		t.Fatalf("expected 1 private feed, got %v", body)
+	}
+	want := "https://notify.example.com/feeds/private/" + aliceToken + ".xml"
+	if private[0].(map[string]any)["url"] != want {
+		t.Fatalf("expected absolute private feed URL %q, got %v", want, private)
+	}
+}

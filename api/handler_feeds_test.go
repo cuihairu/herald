@@ -15,7 +15,7 @@ import (
 // feedTestEnv builds a server with the §9 pull half wired: a store, the
 // channel metadata, a surface registry (private token resolution) and a
 // relation registry (read-time admission).
-func feedTestEnv(t *testing.T, mutate func(store *feeds.Store, surfaces *audience.SurfaceRegistry, relations *audience.Registry)) *testEnv {
+func feedTestEnv(t *testing.T, mutate func(store *feeds.Store, surfaces *audience.SurfaceRegistry, relations *audience.Registry), opts ...func(*Config)) *testEnv {
 	t.Helper()
 	store := feeds.NewStore(0)
 	surfaces := audience.NewSurfaceRegistry()
@@ -25,6 +25,9 @@ func feedTestEnv(t *testing.T, mutate func(store *feeds.Store, surfaces *audienc
 		c.FeedMeta = feeds.ChannelMeta{Title: "Herald 测试", Link: "https://herald.example", Description: "测试 feed"}
 		c.FeedSurfaces = surfaces
 		c.FeedRelations = relations
+		for _, opt := range opts {
+			opt(c)
+		}
 	})
 	if mutate != nil {
 		mutate(store, surfaces, relations)

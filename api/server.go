@@ -70,6 +70,12 @@ type Config struct {
 	Timeout             time.Duration
 	MaxRequestBodyBytes int64
 	RequestBodyLimits   map[string]int64
+	// PublicBaseURL is server.public_base_url (APP-M1-09): the externally
+	// reachable origin when serve sits behind an API gateway on its own
+	// domain. Empty keeps every public URL relative. It prefixes the feed
+	// addresses the dashboard copies so an RSS reader can subscribe
+	// through the gateway instead of the internal bind address.
+	PublicBaseURL string
 
 	Router          *route.Router
 	Queue           core.Queue
@@ -190,6 +196,9 @@ func NewServer(config *Config) *Server {
 	// APP-M1-08: console mutations fold into the same registry the App
 	// API authenticates against.
 	handler.SetAppRegistry(config.Apps)
+	if config.PublicBaseURL != "" {
+		handler.SetPublicBaseURL(config.PublicBaseURL)
+	}
 	if config.Metrics != nil {
 		handler.SetMetrics(config.Metrics)
 	}

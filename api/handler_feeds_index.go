@@ -44,7 +44,7 @@ func (h *Handler) HandleFeedsIndex(w http.ResponseWriter, r *http.Request) {
 		items := h.feedStore.Public(cat)
 		public = append(public, feedEntry{
 			Name:   cat,
-			URL:    "/feeds/" + cat + ".xml",
+			URL:    h.feedURL("/feeds/" + cat + ".xml"),
 			Total:  len(items),
 			Recent: preview(items),
 		})
@@ -56,7 +56,7 @@ func (h *Handler) HandleFeedsIndex(w http.ResponseWriter, r *http.Request) {
 			items := h.feedStore.Private(audienceID, h.feedAllows(audienceID))
 			private = append(private, feedEntry{
 				Audience: audienceID,
-				URL:      "/feeds/private/" + token + ".xml",
+				URL:      h.feedURL("/feeds/private/" + token + ".xml"),
 				Total:    len(items),
 				Recent:   preview(items),
 			})
@@ -68,4 +68,11 @@ func (h *Handler) HandleFeedsIndex(w http.ResponseWriter, r *http.Request) {
 		Message: "ok",
 		Data:    map[string]interface{}{"public": public, "private": private},
 	})
+}
+
+// feedURL prefixes the configured public base onto a feed path
+// (APP-M1-09). Without a base — the default — the path is returned as-is,
+// the pre-gateway shape every existing consumer already handles.
+func (h *Handler) feedURL(path string) string {
+	return h.publicBaseURL + path
 }

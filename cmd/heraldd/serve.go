@@ -488,8 +488,11 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 	if cfg.Feeds.Enabled {
 		feedStore = feeds.NewStore(cfg.Feeds.MaxItems)
 		feedMeta = feeds.ChannelMeta{
-			Title:       orDefault(cfg.Feeds.Title, "Herald 通知"),
-			Link:        cfg.Feeds.Link,
+			Title: orDefault(cfg.Feeds.Title, "Herald 通知"),
+			// An explicit feeds.link wins; otherwise the public base URL
+			// (APP-M1-09) doubles as the channel site link, so the feed
+			// renders a real <link> behind a gateway on its own domain.
+			Link:        orDefault(cfg.Feeds.Link, cfg.Server.PublicBaseURL),
 			Description: cfg.Feeds.Description,
 		}
 	}
@@ -641,6 +644,7 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		Timeout:             cfg.Server.Timeout,
 		MaxRequestBodyBytes: cfg.Server.MaxRequestBodyBytes,
 		RequestBodyLimits:   cfg.Server.RequestBodyLimits,
+		PublicBaseURL:       cfg.Server.PublicBaseURL,
 		Router:              router,
 		Queue:               q,
 		Runtime:             manager,

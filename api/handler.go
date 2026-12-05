@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/cuihairu/herald/core"
 	"github.com/cuihairu/herald/core/ack"
@@ -55,6 +56,11 @@ type Handler struct {
 	sourceSurfaces *audience.SurfaceRegistry
 	sourceBot      BotSourceConfig
 	sourceMP       WeChatMPSourceConfig
+	// publicBaseURL is server.public_base_url (APP-M1-09): the origin
+	// clients reach through the API gateway. Empty keeps public URLs
+	// relative; when set, the feed index joins it onto the feed paths so
+	// copied addresses work from outside the internal bind.
+	publicBaseURL string
 }
 
 // NewHandler creates a new handler
@@ -98,6 +104,12 @@ func (h *Handler) SetMetrics(s *metrics.Sampler) {
 // callbacks and the URL verification challenge work either way.
 func (h *Handler) SetCardCallbackKey(key string) {
 	h.cardEncryptKey = key
+}
+
+// SetPublicBaseURL sets the externally reachable origin (APP-M1-09) the
+// feed index prefixes onto feed paths. Empty keeps them relative.
+func (h *Handler) SetPublicBaseURL(base string) {
+	h.publicBaseURL = strings.TrimSuffix(base, "/")
 }
 
 // GetTemplateManager returns the template manager
