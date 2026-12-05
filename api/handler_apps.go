@@ -19,6 +19,8 @@ import (
 	"github.com/cuihairu/herald/core/service"
 	"github.com/cuihairu/herald/core/template"
 	"github.com/cuihairu/herald/internal/logger"
+	"github.com/cuihairu/herald/internal/store"
+	"github.com/google/uuid"
 )
 
 // The §13.1 集成者接入面. App routes authenticate with the namespace's
@@ -554,6 +556,36 @@ func (s *Server) runDispatch(w http.ResponseWriter, r *http.Request, app string,
 	// with 422 inside Dispatch.
 	templates, _ := s.apps.Templates(app)
 
+	// The event identity (APP-M3-05): one accepted trigger is one event.
+	// An integrator-supplied id rides through; otherwise the process
+	// mints one so every app dispatch carries an idempotency identity
+	// end to end — the dedup gate, the tasks and the persisted deliveries
+	// all name the same event. The row lands before the dedup gate runs
+	// inside Dispatch, so an intercepted trigger still has its event row:
+	// "event present, deliveries absent" is the interception semantics.
+	// Best effort — a history write failure must not fail the trigger.
+	eventID := body.EventID
+	if s.appEvents != nil {
+		if eventID == "" {
+			eventID = uuid.NewString()
+		}
+		ev := &store.AppEvent{
+			ID:    eventID,
+			AppID: app,
+			Kind:  body.Category,
+			// Target carries the dispatch's audience ids (comma-joined,
+			// the same vocabulary app_deliveries.audience_id keys on —
+			// the §3 wire target has already mapped through
+			// audienceIDOfTarget by the time runDispatch sees it).
+			Target:  strings.Join(body.Audiences, ","),
+			Urgency: urgency.String(),
+			Title:   body.Title,
+		}
+		if err := s.appEvents.SaveAppEvent(ev); err != nil {
+			logger.Error("app event persist failed", "app", app, "event", eventID, "error", err)
+		}
+	}
+
 	out, err := s.notificationSvc.Dispatch(r.Context(), service.DispatchRequest{
 		Spec: service.DispatchSpec{
 			App:          app,
@@ -562,7 +594,7 @@ func (s *Server) runDispatch(w http.ResponseWriter, r *http.Request, app string,
 			RelationType: rel,
 			Audiences:    body.Audiences,
 			DedupKey:     body.DedupKey,
-			EventID:      body.EventID,
+			EventID:      eventID,
 			State:        body.State,
 			Template:     body.Template,
 			Params:       body.Params,

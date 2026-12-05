@@ -468,8 +468,9 @@ func TestAppTemplatesNilRegistry(t *testing.T) {
 
 // dispatchEnv wires the full §13.3 face: apps registry, the §6 policy,
 // the 关系×联系面 pair (alice holds an active email surface plus her
-// subscription), and one enabled email provider.
-func dispatchEnv(t *testing.T) *testEnv {
+// subscription), and one enabled email provider. Extra options run after
+// the standard wiring (the event-history store, APP-M3-05).
+func dispatchEnv(t *testing.T, extra ...func(*Config)) *testEnv {
 	t.Helper()
 	relations := audience.NewRegistry()
 	surfaces := audience.NewSurfaceRegistry()
@@ -486,13 +487,14 @@ func dispatchEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("policy: %v", err)
 	}
-	e := newTestEnv(t, func(c *Config) {
+	wire := func(c *Config) {
 		c.Apps = seedAppsRegistry()
 		c.Delivery = policy
 		c.Filter = audience.NewFilter(relations, surfaces)
 		c.FeedRelations = relations
 		c.FeedSurfaces = surfaces
-	})
+	}
+	e := newTestEnv(t, append([]func(*Config){wire}, extra...)...)
 	if err := e.runtime.RegisterProvider("email", &stubProvider{name: "email", pType: "email"}, true); err != nil {
 		t.Fatalf("register provider: %v", err)
 	}

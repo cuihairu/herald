@@ -75,6 +75,9 @@ success_rate = delivered / (delivered + failed + dead)
 | 任务状态机 | `core/types.go` DeliveryStatus 七值 |
 | 终态集合 | `core/deliverystore/deliverystore.go` Status 分支（delivered/failed/dead） |
 | 任务行落库（含 event_id/retry_count/updated_at） | `internal/store/deliveries.go`（M3-01 persister 异步写） |
+| 事件行落库（接受即写，拦截事件也有行） | `internal/store/events.go`（APP-M3-05：SaveAppEvent，ON CONFLICT DO NOTHING 首次接受不动） |
+| 事件→投递关联读（扇出/拦截两用） | `internal/store/events.go`（AppDeliveriesByEvent：拦截=空集） |
+| 触发面事件写入点 | `api/handler_apps.go` runDispatch（去重门之前、尽力而为；未传 id 进程铸号） |
 | 去重拦截先于任务创建 | `core/service/dispatch.go` §11 gate（Suppress → 无任务） |
 | 保留清理与过期键 | `internal/store/history.go`（M3-02：events.created_at / deliveries.updated_at，严格 `<`，批次 5000） |
 | 内存热窗桶语义先例 | `core/logstore/logstore.go` Timeseries（bucket 宽度上限防护） |

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"testing"
@@ -389,6 +390,73 @@ func TestPostgresConcurrentRotationCeiling(t *testing.T) {
 	}
 	if _, ok := reg.Authenticate(created.Info.AppID, created.Secret); ok {
 		t.Errorf("revoked birth key authenticates after reload")
+	}
+}
+
+// TestPostgresAppEventFaces (APP-M3-05) runs the event writer and the
+// event→delivery linkage on the real postgres: the ON CONFLICT DO
+// NOTHING shape under the dialect's placeholder rewriting, the
+// first-acceptance-wins rule, and the fanout read.
+func TestPostgresAppEventFaces(t *testing.T) {
+	dsn := os.Getenv(pgTestDSNEnv)
+	if dsn == "" {
+		dsn = pgTestDSNDefault
+	}
+	if !postgresReachable(t, dsn) {
+		t.Skipf("postgres unreachable at %s (start deploy/postgres-compose.yml to run this leg)", dsn)
+	}
+
+	db, err := OpenDialect(DialectPostgres, dsn)
+	if err != nil {
+		t.Fatalf("OpenDialect(postgres): %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.sql.Exec(`TRUNCATE TABLE app_events, app_deliveries`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	stamp := time.Unix(1764900000, 0)
+	if err := db.SaveAppEvent(&AppEvent{ID: "pg_evt_1", AppID: "her_pg_events",
+		Kind: "deploy", Target: "user.alice", Urgency: "urgent", Title: "first", CreatedAt: stamp}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	// The repeat push of the same outbox id keeps the first acceptance.
+	if err := db.SaveAppEvent(&AppEvent{ID: "pg_evt_1", AppID: "her_pg_events",
+		Kind: "deploy", Title: "repeat", CreatedAt: stamp.Add(time.Hour)}); err != nil {
+		t.Fatalf("repeat save: %v", err)
+	}
+	got, err := db.AppEventByID("pg_evt_1")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if got.Title != "first" || !got.CreatedAt.Equal(stamp.UTC()) {
+		t.Fatalf("repeat clobbered the first acceptance: %+v", got)
+	}
+
+	list, err := db.AppEventsByApp("her_pg_events", 0)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != "pg_evt_1" || list[0].Kind != "deploy" || list[0].Target != "user.alice" {
+		t.Fatalf("pg list: %+v", list)
+	}
+
+	var batch []*AppDelivery
+	for i, ev := range []string{"pg_evt_1", "pg_evt_1", "pg_evt_2"} {
+		batch = append(batch, &AppDelivery{ID: fmt.Sprintf("pg_del_%d", i), AppID: "her_pg_events",
+			Provider: "webhook", Status: "delivered", EventID: ev,
+			CreatedAt: stamp.Add(time.Duration(i) * time.Second), UpdatedAt: stamp})
+	}
+	if err := db.SaveAppDeliveries(batch); err != nil {
+		t.Fatalf("seed deliveries: %v", err)
+	}
+	linked, err := db.AppDeliveriesByEvent("her_pg_events", "pg_evt_1", 0)
+	if err != nil {
+		t.Fatalf("by event: %v", err)
+	}
+	if len(linked) != 2 || linked[0].ID != "pg_del_0" || linked[1].ID != "pg_del_1" {
+		t.Fatalf("pg fanout: want [pg_del_0 pg_del_1], got %+v", linked)
 	}
 }
 

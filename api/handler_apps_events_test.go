@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"testing"
 
 	"github.com/cuihairu/herald/core/audience"
+	"github.com/cuihairu/herald/internal/store"
 )
 
 // eventsEnv is the dispatch env with a §3-shaped namespace: the notice
@@ -176,5 +178,128 @@ func TestAppEventsRoundTripDedup(t *testing.T) {
 	raw, _ := json.Marshal(out)
 	if len(raw) == 0 {
 		t.Fatalf("empty outcome")
+	}
+}
+
+// APP-M3-05: the dispatch face persists one event row per accepted
+// trigger, before the dedup gate runs. An integrator-supplied id rides
+// through; a trigger without one mints its own. A suppressed repeat
+// still gets its event row and no delivery rows — "event present,
+// deliveries absent" is the interception semantics.
+func TestAppDispatchPersistsEvents(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "herald.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	e := dispatchEnv(t, func(c *Config) { c.AppEvents = db })
+	trigger := map[string]string{"Authorization": "Bearer demo-app-trigger"}
+	reg := map[string]string{"Authorization": "Bearer demo-app-full"}
+	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, reg); code != 200 {
+		t.Fatalf("category register: got %d", code)
+	}
+
+	// An explicit event id rides through to the event row with the
+	// request's taxonomy.
+	code, body := e.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+		`{"category":"alerts","audiences":["alice"],"event_id":"evt-ext-1","title":"node down"}`, trigger)
+	if code != 200 {
+		t.Fatalf("dispatch: got %d %v", code, body)
+	}
+	ev, err := db.AppEventByID("evt-ext-1")
+	if err != nil {
+		t.Fatalf("event row: %v", err)
+	}
+	if ev.AppID != "demo-app" || ev.Kind != "alerts" || ev.Urgency != "urgent" ||
+		ev.Target != "alice" || ev.Title != "node down" {
+		t.Fatalf("event row content: %+v", ev)
+	}
+
+	// No id supplied: the face mints one, so the row exists and is
+	// distinct from any prior event.
+	code, _ = e.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+		`{"category":"alerts","audiences":["alice"],"title":"second trigger"}`, trigger)
+	if code != 200 {
+		t.Fatalf("second dispatch: got %d", code)
+	}
+	events, err := db.AppEventsByApp("demo-app", 0)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("event rows: want 2, got %d (%v)", len(events), events)
+	}
+	var minted string
+	for _, ev := range events {
+		if ev.ID != "evt-ext-1" {
+			minted = ev.ID
+		}
+	}
+	if minted == "" {
+		t.Fatalf("no minted id among %v", events)
+	}
+
+	// The same trigger again: the dedup gate folds the dispatch, but the
+	// event row still lands — with no delivery rows behind it.
+	code, body = e.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+		`{"category":"alerts","audiences":["alice"],"title":"second trigger"}`, trigger)
+	if code != 200 {
+		t.Fatalf("repeat dispatch: got %d", code)
+	}
+	if body["data"].(map[string]any)["suppressed"] != true {
+		t.Fatalf("repeat: want suppressed, got %v", body)
+	}
+	events, err = db.AppEventsByApp("demo-app", 0)
+	if err != nil {
+		t.Fatalf("list events after repeat: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("intercepted event must still land: want 3 rows, got %d", len(events))
+	}
+	var intercepted string
+	for _, ev := range events {
+		if ev.Title == "second trigger" && ev.ID != minted {
+			intercepted = ev.ID
+		}
+	}
+	if intercepted == "" {
+		t.Fatalf("the folded repeat has no event row: %v", events)
+	}
+	linked, err := db.AppDeliveriesByEvent("demo-app", intercepted, 0)
+	if err != nil {
+		t.Fatalf("linked deliveries: %v", err)
+	}
+	if len(linked) != 0 {
+		t.Fatalf("intercepted event has delivery rows: %+v", linked)
+	}
+
+	// A dead store must not fail the trigger — the write is best effort.
+	closed, err := store.Open(filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatalf("open closed store: %v", err)
+	}
+	_ = closed.Close()
+	e = dispatchEnv(t, func(c *Config) { c.AppEvents = closed })
+	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, reg); code != 200 {
+		t.Fatalf("category register on the dead-store env: got %d", code)
+	}
+	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+		`{"category":"alerts","audiences":["alice"]}`, trigger); code != 200 {
+		t.Fatalf("dispatch with dead history store: got %d, want 200", code)
+	}
+}
+
+// Nil store keeps the dispatch face working with no event history (the
+// pre-M3-05 shape stays legal).
+func TestAppDispatchNilEventStore(t *testing.T) {
+	e := dispatchEnv(t)
+	reg := map[string]string{"Authorization": "Bearer demo-app-full"}
+	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, reg); code != 200 {
+		t.Fatalf("category register: got %d", code)
+	}
+	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+		`{"category":"alerts","audiences":["alice"]}`, map[string]string{"Authorization": "Bearer demo-app-trigger"}); code != 200 {
+		t.Fatal("dispatch without event history must still deliver")
 	}
 }

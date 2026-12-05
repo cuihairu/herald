@@ -364,6 +364,51 @@ func TestDispatchDedupSuppression(t *testing.T) {
 	}
 }
 
+// TestDispatchEventIDFansOutUnchanged (APP-M3-05): one event folding
+// into several delivery tasks keeps the same event id on every task —
+// the linkage the history store keys on — and a repeat of the same
+// event id folds at the gate before any new task exists.
+func TestDispatchEventIDFansOutUnchanged(t *testing.T) {
+	svc, relations, surfaces, q, _ := dispatchService(t, time.Minute)
+	activate(t, surfaces, relations, "alice", "alerts")
+	activate(t, surfaces, relations, "bob", "alerts")
+
+	req := DispatchRequest{
+		Spec: DispatchSpec{
+			App:       "demo-app",
+			Category:  "alerts",
+			EventID:   "evt-fanout",
+			Audiences: []string{"bob", "alice"},
+		},
+		Policy: dispatchPolicy(t),
+		Filter: audience.NewFilter(relations, surfaces),
+	}
+	out, err := svc.Dispatch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if len(out.TaskIDs) != 2 {
+		t.Fatalf("bookkeeping: want 2 task ids, got %v", out.TaskIDs)
+	}
+	if len(q.tasks) != 2 {
+		t.Fatalf("tasks: want the two-audience fanout, got %d", len(q.tasks))
+	}
+	for _, task := range q.tasks {
+		if task.EventID != "evt-fanout" {
+			t.Fatalf("task %s lost the event id: %q", task.ID, task.EventID)
+		}
+	}
+
+	second, err := svc.Dispatch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("repeat dispatch: %v", err)
+	}
+	if !second.Suppressed || len(q.tasks) != 2 {
+		t.Fatalf("repeat: want suppressed with no new tasks, got suppressed=%v tasks=%d",
+			second.Suppressed, len(q.tasks))
+	}
+}
+
 // TestDispatchTemplateNamespace: rendering goes through the namespace's
 // own manager; an unknown template there is a refusal even if the global
 // table holds a template of the same name.
