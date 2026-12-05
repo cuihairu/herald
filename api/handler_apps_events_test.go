@@ -10,6 +10,7 @@ import (
 
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/deliverystore"
+	"github.com/cuihairu/herald/internal/appplatform"
 	"github.com/cuihairu/herald/internal/store"
 )
 
@@ -516,5 +517,76 @@ func TestMergeAppDeliveriesArms(t *testing.T) {
 	}
 	if mergeAppDeliveries(nil, nil) == nil || len(mergeAppDeliveries(nil, nil)) != 0 {
 		t.Fatal("empty union must stay an empty slice, not nil")
+	}
+}
+
+// APP-M1-11: the M3-05 event row is the ledger every API replica shares.
+// The row below is written the way replica A's accept would leave it
+// (cold §11 gate here — the in-process gate has never seen the id), so
+// only the store-ledger short-circuit can answer the repeat, and a
+// second plan never enqueues on this replica either.
+func TestAppDispatchRepeatedEventIDSuppressesAcrossReplicas(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "herald.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	e := dispatchEnv(t, func(c *Config) { c.AppHistory = db })
+	trigger := map[string]string{"Authorization": "Bearer demo-app-trigger"}
+	reg := map[string]string{"Authorization": "Bearer demo-app-full"}
+	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, reg); code != 200 {
+		t.Fatalf("category register: got %d", code)
+	}
+
+	// Replica A already accepted evt-xrep-1: its event row is in the
+	// shared store, this process's gate knows nothing about it.
+	if err := db.SaveAppEvent(&store.AppEvent{
+		ID: "evt-xrep-1", AppID: "demo-app", Kind: "alerts",
+		Target: "alice", Urgency: "urgent", Title: "node down",
+	}); err != nil {
+		t.Fatalf("seed replica-A event row: %v", err)
+	}
+
+	first := `{"category":"alerts","audiences":["alice"],"event_id":"evt-xrep-1","title":"node down"}`
+	code, body := e.do(t, "POST", "/api/v1/apps/demo-app/dispatch", first, trigger)
+	if code != 200 {
+		t.Fatalf("repeat dispatch: got %d %v", code, body)
+	}
+	data, _ := body["data"].(map[string]any)
+	if data == nil || data["suppressed"] != true {
+		t.Fatalf("event id accepted at another replica must answer suppressed, got %v", data)
+	}
+	if _, has := data["task_ids"]; has {
+		t.Fatalf("cross-replica repeat enqueued a second plan: %v", data)
+	}
+
+	// A fresh id still plans normally — the ledger only bites repeats.
+	// The title differs from the folded row so the gate's content leg
+	// (§11) stays out of the answer.
+	second := `{"category":"alerts","audiences":["alice"],"event_id":"evt-xrep-2","title":"disk full"}`
+	code, body = e.do(t, "POST", "/api/v1/apps/demo-app/dispatch", second, trigger)
+	if code != 200 {
+		t.Fatalf("fresh event id: got %d %v", code, body)
+	}
+	if data, _ = body["data"].(map[string]any); data == nil || data["suppressed"] == true {
+		t.Fatalf("fresh event id must plan, got %v", data)
+	}
+	if ids, _ := data["task_ids"].([]any); len(ids) == 0 {
+		t.Fatalf("fresh event id enqueued nothing: %v", data)
+	}
+}
+
+// APP-M1-11: a per-request store fold that fails (store down, mirror
+// unwired) must not take the face down — the error is logged and the
+// request authenticates against the last fold it already holds.
+func TestAppScopeSyncFailureFailsOpenOnLastFold(t *testing.T) {
+	e := dispatchEnv(t)
+	// An unwired mirror: SyncApp refuses every call with a non-NotFound
+	// error, the shape a down store produces.
+	e.server.appPlatform = appplatform.NewMirror(e.server.apps, nil)
+	h := map[string]string{"Authorization": "Bearer demo-app-full"}
+	if code, body := e.do(t, "GET", "/api/v1/apps/demo-app", "", h); code != 200 {
+		t.Fatalf("store fold failed but the last fold stands: got %d %v", code, body)
 	}
 }

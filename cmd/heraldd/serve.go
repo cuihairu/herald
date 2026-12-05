@@ -239,7 +239,9 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 	// App history (§3.1, APP-M3-01): terminal delivery snapshots persist on
 	// one background writer so the delivery chain never blocks on the
 	// store. Needs both the runtime and a store, so the sink wires here.
-	if credStore != nil {
+	// The writer rides the worker role (APP-M1-11): deliveries — and the
+	// terminal states they produce — happen where the queue is consumed.
+	if credStore != nil && cfg.Server.HasRole(config.RoleWorker) {
 		persister := store.NewDeliveryPersister(credStore, 0)
 		persister.Start()
 		manager.SetDeliverySink(persister.Enqueue)
@@ -249,8 +251,11 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 	// History retention (§3.1, APP-M3-02): the cleaner ages app_events and
 	// app_deliveries out of the store on a daily pass, first run at boot so
 	// a restart after downtime reaps the accumulated backlog. retention
-	// unset keeps the design default of 7 days.
-	if credStore != nil {
+	// unset keeps the design default of 7 days. The pass is scheduled
+	// work — it rides the scheduler role (APP-M1-11), so a fleet reaps
+	// from one place instead of racing every replica's cleaner against
+	// the others.
+	if credStore != nil && cfg.Server.HasRole(config.RoleScheduler) {
 		days := cfg.History.RetentionDays
 		if days <= 0 {
 			days = store.DefaultRetentionDays
@@ -727,27 +732,34 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 // and the optional digest/reconcile background loops. ctx is owned by
 // serveCmd; cancel aborts the API server on a fatal start error.
 func (d *serveDeps) start(ctx context.Context, cancel context.CancelFunc) {
-	go func() {
-		if err := d.srv.Start(ctx); err != nil {
-			logger.Error("server error", "error", err)
-			cancel()
-		}
-	}()
+	// §2.4 run roles (APP-M1-11): one build, gated start. The default
+	// (no roles configured) runs every role — the single-process
+	// deployment is exactly what it always was.
+	if d.cfg.Server.HasRole(config.RoleAPI) {
+		go func() {
+			if err := d.srv.Start(ctx); err != nil {
+				logger.Error("server error", "error", err)
+				cancel()
+			}
+		}()
 
-	go func() {
-		// Start launches ListenAndServe in its own goroutine and always
-		// returns nil; bind failures are logged inside Start.
-		_ = d.wsServer.Start()
-	}()
+		go func() {
+			// Start launches ListenAndServe in its own goroutine and always
+			// returns nil; bind failures are logged inside Start.
+			_ = d.wsServer.Start()
+		}()
+	}
 
-	go d.pool.Run(ctx)
+	if d.cfg.Server.HasRole(config.RoleWorker) {
+		go d.pool.Run(ctx)
+	}
 
 	// Digest flip loop (关系详设 §10): the aggregator was wired into the
 	// API server above; this loop flips due windows. The redis lease
 	// (锁选主) keeps multi-instance fleets flipping each window exactly
 	// once; without redis_addr the loop runs unlocked, assuming a single
 	// instance.
-	if d.digestAgg != nil {
+	if d.cfg.Server.HasRole(config.RoleScheduler) && d.digestAgg != nil {
 		interval := d.cfg.Digest.Interval
 		if interval <= 0 {
 			interval = time.Minute
@@ -762,7 +774,7 @@ func (d *serveDeps) start(ctx context.Context, cancel context.CancelFunc) {
 	// the platforms on a schedule. The redis lease (锁选主) keeps a
 	// multi-instance fleet sweeping exactly once per round; probe errors
 	// skip — 对账 never guesses.
-	if d.reconciler != nil {
+	if d.cfg.Server.HasRole(config.RoleScheduler) && d.reconciler != nil {
 		interval := d.cfg.Sources.Reconcile.Interval
 		if interval <= 0 {
 			interval = time.Hour

@@ -43,6 +43,24 @@ func (s *Server) withApp(scope apps.Scope, fn http.HandlerFunc) http.HandlerFunc
 	}
 }
 
+// syncAppFromStore re-reads one app's store rows into the runtime
+// registry (APP-M1-11): the §2.4 store is the authoritative app state
+// every API replica shares, so the auth gate folds the row before the
+// registry answers — another replica's mint, rotation, revocation or
+// disable/enable takes effect on this process's very next request
+// instead of after a restart. Best effort: ErrNotFound is the seed and
+// unknown-app shape (the registry's own answer stands), a failed read
+// keeps the last folded state (the whole face is store-backed anyway;
+// the fold failing means the request fails one gate later).
+func (s *Server) syncAppFromStore(app string) {
+	if s.appPlatform == nil {
+		return
+	}
+	if err := s.appPlatform.SyncApp(app); err != nil && !errors.Is(err, store.ErrNotFound) {
+		logger.Error("app store fold failed", "app", app, "error", err)
+	}
+}
+
 // withAppScope is the check half of withApp, for handlers that route
 // several methods (and therefore scopes) through one endpoint.
 func (s *Server) withAppScope(w http.ResponseWriter, r *http.Request, scope apps.Scope) bool {
@@ -50,6 +68,7 @@ func (s *Server) withAppScope(w http.ResponseWriter, r *http.Request, scope apps
 		http.NotFound(w, r)
 		return false
 	}
+	s.syncAppFromStore(r.PathValue("app"))
 	scopes, ok := s.apps.Authenticate(r.PathValue("app"), appSecret(r))
 	if !ok {
 		s.handler.respondError(w, http.StatusUnauthorized, "invalid app credentials")
@@ -113,6 +132,7 @@ func (s *Server) handleAppShow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app := r.PathValue("app")
+	s.syncAppFromStore(app)
 	scopes, _ := s.apps.Authenticate(app, appSecret(r))
 	s.handler.respondJSON(w, &Response{Code: 0, Message: "ok", Data: map[string]any{
 		"name":   app,
@@ -569,6 +589,20 @@ func (s *Server) runDispatch(w http.ResponseWriter, r *http.Request, app string,
 	if s.appHistory != nil {
 		if eventID == "" {
 			eventID = uuid.NewString()
+		} else if _, err := s.appHistory.AppEventByID(eventID); err == nil {
+			// §11 event idempotency across replicas (APP-M1-11): the
+			// M3-05 event row is the ledger every API replica shares,
+			// so a repeat id — retried here or accepted at another
+			// replica — is already one accepted trigger. Answer the
+			// gate's suppress shape; a second plan never enqueues. The
+			// in-process §14 gate keeps the same leg for callers that
+			// bypass this face.
+			s.handler.respondJSON(w, &Response{Code: 0, Message: "ok", Data: service.DispatchOutcome{
+				Category:   body.Category,
+				Urgency:    urgency.String(),
+				Suppressed: true,
+			}})
+			return
 		}
 		ev := &store.AppEvent{
 			ID:    eventID,

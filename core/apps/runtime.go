@@ -108,6 +108,11 @@ func (r *Registry) RevokeToken(app, secretHash string) {
 // Hashes absent from the list are dropped, new hashes are admitted after
 // the cross-app reuse check. Unknown namespaces refuse — the caller folds
 // the app with AddApp first.
+//
+// An identical active set is a no-op (APP-M1-11): the store-authoritative
+// auth face re-syncs on every request, so the steady state — nothing
+// changed since the last fold — must not rebuild the token slice under
+// the write lock on each hit.
 func (r *Registry) SyncTokens(app string, tokens []HashToken) error {
 	if tokens == nil {
 		tokens = []HashToken{}
@@ -117,6 +122,9 @@ func (r *Registry) SyncTokens(app string, tokens []HashToken) error {
 	a, ok := r.apps[app]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrUnknownApp, app)
+	}
+	if tokensMatchLocked(a.tokens, tokens) {
+		return nil
 	}
 	already := make(map[string]bool, len(a.tokens))
 	for _, t := range a.tokens {
@@ -184,8 +192,49 @@ func (r *Registry) setDisabled(app string, disabled bool) error {
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrUnknownApp, app)
 	}
+	if a.disabled == disabled {
+		return nil
+	}
 	a.disabled = disabled
 	return nil
+}
+
+// tokensMatchLocked reports whether the namespace's current hash tokens
+// are the same active set as the store rows: one-to-one on the hash and
+// the granted scopes. Callers hold r.mu.
+func tokensMatchLocked(current []Token, tokens []HashToken) bool {
+	if len(current) != len(tokens) {
+		return false
+	}
+	byHash := make(map[string]Scopes, len(current))
+	for _, t := range current {
+		if !t.Hashed {
+			// A plaintext seed namespace never matches a store fold —
+			// the §2.3 collision rule keeps the seed authoritative and
+			// SyncApp refuses to drive it anyway.
+			return false
+		}
+		byHash[t.Secret] = t.Scopes
+	}
+	for _, t := range tokens {
+		scopes, ok := byHash[t.SecretHash]
+		if !ok || !scopesEqual(scopes, t.Scopes) {
+			return false
+		}
+	}
+	return true
+}
+
+func scopesEqual(a, b Scopes) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 // checkTokenFreeLocked refuses a hash that any registered app already

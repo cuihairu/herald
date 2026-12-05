@@ -70,6 +70,12 @@ type Server struct {
 	// half with the memory hot window through it. nil keeps both faces
 	// working with no history.
 	appHistory *store.DB
+	// appPlatform is the store→registry mirror (APP-M1-08). The auth
+	// gate drives it per request (APP-M1-11) so a store-backed app's
+	// credentials and disabled flag are read from the store — the same
+	// truth every replica shares — before the registry answers. nil
+	// (no console store) keeps the auth gate registry-only.
+	appPlatform *appplatform.Mirror
 }
 
 // Config is the server configuration
@@ -238,10 +244,15 @@ func NewServer(config *Config) *Server {
 		handler.SetConsoleStore(config.Console)
 	}
 	handler.SetStatsLocation(config.StatsLocation)
+	// The store→registry mirror (APP-M1-08) built here and wired onto the
+	// server below: the same mirror serves the §13.1 auth gate
+	// (APP-M1-11), where every app-face request re-reads the store row
+	// first so another replica's create/revoke/disable is honored without
+	// a restart.
+	var appMirror *appplatform.Mirror
 	if config.Console != nil && config.Apps != nil {
-		// APP-M1-08: console credential and app-state writes fold into the
-		// running registry, so the app face authenticates them at once.
-		handler.SetAppPlatform(appplatform.NewMirror(config.Apps, config.Console))
+		appMirror = appplatform.NewMirror(config.Apps, config.Console)
+		handler.SetAppPlatform(appMirror)
 	}
 	// Plain channel names that are not provider instances resolve through
 	// the router's channels block (an explicit provider always wins).
@@ -302,6 +313,10 @@ func NewServer(config *Config) *Server {
 		appHistory:          config.AppHistory,
 		notificationSvc:     notificationSvc,
 	}
+	// The auth gate folds the store row per request (APP-M1-11); the
+	// mirror is nil without a console store and the gate stays
+	// registry-only.
+	s.appPlatform = appMirror
 	if config.Audit != nil {
 		// Dispatch fold audits (§11 去重/折叠明细) land in the same
 		// trail the registries record into — one 流水 answers 谁在何时

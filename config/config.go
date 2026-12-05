@@ -233,6 +233,47 @@ type ServerConfig struct {
 	// absolute feed addresses the dashboard copies and the RSS channel
 	// link; herald never binds or advertises it on its own.
 	PublicBaseURL string `yaml:"public_base_url"`
+	// Roles splits the §2.4 run responsibilities (APP-M1-11): "api"
+	// serves HTTP, "worker" consumes the dispatch queue, "scheduler"
+	// runs the periodic loops (digest flips, source reconcile, history
+	// retention). One build, any subset; the default and the empty list
+	// mean all three — the single-process deployment is untouched. An
+	// unknown name or an all-empty resolution is a config error
+	// (Validate refuses).
+	Roles []string `yaml:"roles"`
+}
+
+// RoleAPI / RoleWorker / RoleScheduler are the §2.4 run roles.
+const (
+	RoleAPI       = "api"
+	RoleWorker    = "worker"
+	RoleScheduler = "scheduler"
+)
+
+// HasRole reports whether the configured roles include one — an empty
+// list means every role (single-process default).
+func (c ServerConfig) HasRole(role string) bool {
+	if len(c.Roles) == 0 {
+		return true
+	}
+	for _, r := range c.Roles {
+		if r == role {
+			return true
+		}
+	}
+	return false
+}
+
+// validateRoles refuses unknown role names; an explicit but empty
+// effective set (e.g. only unknown names) is caught by the same pass.
+func (c ServerConfig) validateRoles() error {
+	known := map[string]bool{RoleAPI: true, RoleWorker: true, RoleScheduler: true}
+	for _, r := range c.Roles {
+		if !known[r] {
+			return fmt.Errorf("server.roles: unknown role %q (use api, worker, scheduler)", r)
+		}
+	}
+	return nil
 }
 
 // WebSocketConfig is the websocket worker server configuration
@@ -715,6 +756,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("server.public_base_url %q is an unresolved environment reference; set the variable or configure a literal URL", c.Server.PublicBaseURL)
 	}
 	if err := validatePublicBaseURL(c.Server.PublicBaseURL); err != nil {
+		return err
+	}
+	// server.roles (APP-M1-11): the §2.4 run-role split — unknown names
+	// refuse at startup, an empty list keeps the single-process default.
+	if err := c.Server.validateRoles(); err != nil {
 		return err
 	}
 	if c.Auth.Enabled && len(c.Auth.APIKeys) == 0 && len(c.Auth.AdminUser) == 0 {

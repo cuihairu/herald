@@ -222,3 +222,106 @@ func TestMirrorRefusesUnusableInputs(t *testing.T) {
 		t.Error("mirror without a registry accepted")
 	}
 }
+
+// APP-M1-11: two API replicas share one store and each keeps its own
+// registry. Replica A folds console writes as they land; replica B's
+// auth gate folds per request (sync-before-auth), so a mint, rotation,
+// revocation or disable/enable that landed at A is honored at B on the
+// very next request — without either replica restarting.
+func TestStoreAuthoritativeAuthAcrossReplicas(t *testing.T) {
+	db := newTestStore(t)
+	regA := newTestRegistry(t)
+	regB := newTestRegistry(t)
+	// A is the console replica; B only ever folds through its auth gate.
+	mA := NewMirror(regA, db)
+	mB := NewMirror(regB, db)
+
+	created, err := db.CreateAppWithSecret("usr_mirror", "Two replicas")
+	if err != nil {
+		t.Fatalf("create app: %v", err)
+	}
+	if err := mA.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("A fold after create: %v", err)
+	}
+	// B has never folded the app; its gate sync picks the row up and the
+	// birth key authenticates at once.
+	if err := mB.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("B fold after create: %v", err)
+	}
+	if _, ok := regB.Authenticate(created.Info.AppID, created.Secret); !ok {
+		t.Fatal("B refuses a key minted at A after its own fold")
+	}
+
+	// Rotate at A; B's next fold admits the replacement and keeps the
+	// predecessor until it is revoked.
+	rotated, err := db.CreateAppSecret(created.Info.AppID)
+	if err != nil {
+		t.Fatalf("rotate at A: %v", err)
+	}
+	if err := mA.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("A fold after rotate: %v", err)
+	}
+	if err := mB.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("B fold after rotate: %v", err)
+	}
+	if _, ok := regB.Authenticate(created.Info.AppID, created.Secret); !ok {
+		t.Error("B dropped the predecessor mid-rotation")
+	}
+	if _, ok := regB.Authenticate(created.Info.AppID, rotated.Secret); !ok {
+		t.Error("B refuses the replacement key minted at A")
+	}
+
+	// Revoke at A; B refuses the dead key on the next request.
+	secrets, err := db.ListAppSecrets(created.Info.AppID)
+	if err != nil {
+		t.Fatalf("list secrets: %v", err)
+	}
+	for _, s := range secrets {
+		if s.Status == "active" && s.ID != rotated.ID {
+			if err := db.RevokeAppSecret(created.Info.AppID, s.ID); err != nil {
+				t.Fatalf("revoke at A: %v", err)
+			}
+		}
+	}
+	if err := mA.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("A fold after revoke: %v", err)
+	}
+	if err := mB.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("B fold after revoke: %v", err)
+	}
+	if _, ok := regB.Authenticate(created.Info.AppID, created.Secret); ok {
+		t.Error("B still authenticates a key revoked at A")
+	}
+
+	// Disable at A; B refuses everything for the app until A re-enables.
+	if err := db.DisableApp(created.Info.AppID); err != nil {
+		t.Fatalf("disable at A: %v", err)
+	}
+	if err := mB.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("B fold after disable: %v", err)
+	}
+	if _, ok := regB.Authenticate(created.Info.AppID, rotated.Secret); ok {
+		t.Error("B authenticates a disabled app")
+	}
+	if err := db.EnableApp(created.Info.AppID); err != nil {
+		t.Fatalf("enable at A: %v", err)
+	}
+	if err := mB.SyncApp(created.Info.AppID); err != nil {
+		t.Fatalf("B fold after enable: %v", err)
+	}
+	if _, ok := regB.Authenticate(created.Info.AppID, rotated.Secret); !ok {
+		t.Error("B refuses a re-enabled app")
+	}
+
+	// The seed stays registry-only on both replicas: no store row exists,
+	// the fold answers ErrNotFound, and the seed credential keeps working.
+	if err := mB.SyncApp("seeded"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("seed fold: want ErrNotFound, got %v", err)
+	}
+	if _, ok := regB.Authenticate("seeded", "seed-secret"); !ok {
+		t.Error("B lost its seed credential")
+	}
+	if _, ok := regB.Authenticate("her_nosuch00000000", "x"); ok {
+		t.Error("B authenticated an unknown app")
+	}
+}

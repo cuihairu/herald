@@ -1187,3 +1187,57 @@ func TestHistoryConfigValidate(t *testing.T) {
 		t.Fatal("negative retention_days accepted")
 	}
 }
+
+// APP-M1-11: the §2.4 run-role split — unknown names refuse, the empty
+// list keeps the single-process default, and HasRole answers per role.
+func TestServerRolesValidateAndGate(t *testing.T) {
+	base := func() *Config {
+		cfg := Default()
+		cfg.Server.Addr = "127.0.0.1:8080"
+		cfg.WebSocket.Addr = "127.0.0.1:8081"
+		return cfg
+	}
+
+	t.Run("unknown role refuses at startup", func(t *testing.T) {
+		cfg := base()
+		cfg.Server.Roles = []string{"api", "cron"}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "unknown role") {
+			t.Errorf("want unknown-role refusal, got %v", err)
+		}
+	})
+
+	t.Run("every known subset validates", func(t *testing.T) {
+		for _, roles := range [][]string{
+			{"api"}, {"worker"}, {"scheduler"},
+			{"api", "worker"}, {"api", "scheduler"}, {"worker", "scheduler"},
+			{"api", "worker", "scheduler"},
+		} {
+			cfg := base()
+			cfg.Server.Roles = roles
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("roles %v: unexpected refusal %v", roles, err)
+			}
+		}
+	})
+
+	t.Run("empty list means every role", func(t *testing.T) {
+		cfg := base()
+		cfg.Server.Roles = nil
+		for _, role := range []string{"api", "worker", "scheduler"} {
+			if !cfg.Server.HasRole(role) {
+				t.Errorf("empty roles: %q must be on", role)
+			}
+		}
+	})
+
+	t.Run("HasRole answers the configured subset", func(t *testing.T) {
+		cfg := base()
+		cfg.Server.Roles = []string{"api"}
+		if !cfg.Server.HasRole("api") {
+			t.Error("api must be on")
+		}
+		if cfg.Server.HasRole("worker") || cfg.Server.HasRole("scheduler") {
+			t.Error("worker/scheduler must be off")
+		}
+	})
+}

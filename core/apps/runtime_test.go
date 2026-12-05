@@ -393,3 +393,104 @@ func TestEnableAppRestoresAuthentication(t *testing.T) {
 		t.Errorf("unknown app: expected ErrUnknownApp, got %v", err)
 	}
 }
+
+// APP-M1-11: the store-authoritative auth face re-syncs on every request,
+// so SyncTokens must treat an identical active set as a no-op — the
+// steady state never rebuilds the token slice. A plaintext seed
+// namespace never matches a hash fold, and any real drift (hash or
+// scope) still swaps.
+func TestSyncTokensSameSetIsNoop(t *testing.T) {
+	r, err := NewRegistry(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AddApp(RuntimeApp{Name: "her_x"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	one := hashOf("her_sk_one00000000000000000000000000000000")
+	two := hashOf("her_sk_two00000000000000000000000000000000")
+	set := []HashToken{
+		{SecretHash: one, Scopes: scopesFor(t, "trigger")},
+		{SecretHash: two, Scopes: scopesFor(t, "query")},
+	}
+	if err := r.SyncTokens("her_x", set); err != nil {
+		t.Fatalf("initial fold: %v", err)
+	}
+	// The identical set is accepted and leaves the namespace working.
+	if err := r.SyncTokens("her_x", set); err != nil {
+		t.Fatalf("same-set fold: %v", err)
+	}
+	if _, ok := r.Authenticate("her_x", "her_sk_one00000000000000000000000000000000"); !ok {
+		t.Error("same-set fold disturbed authentication")
+	}
+
+	// Same hashes, drifted scopes: a real change, not a no-op.
+	drifted := []HashToken{
+		{SecretHash: one, Scopes: scopesFor(t, "trigger", "query", "config")},
+		{SecretHash: two, Scopes: scopesFor(t, "query")},
+	}
+	if err := r.SyncTokens("her_x", drifted); err != nil {
+		t.Fatalf("scope-drift fold: %v", err)
+	}
+	scopes, ok := r.Authenticate("her_x", "her_sk_one00000000000000000000000000000000")
+	if !ok || !scopes.Allows(ScopeConfig) {
+		t.Error("scope drift did not land")
+	}
+
+	// A plaintext seed namespace never reads as the same set — the fold
+	// proceeds to a plain swap (the §2.3 seed guard lives in the mirror's
+	// StoreBacked check, tested there), which is what makes the no-op
+	// safe for store-backed namespaces only.
+	seed, err := NewRegistry([]SeedApp{{
+		Name:   "seeded",
+		Tokens: []SeedToken{{Secret: "seed-secret", Scopes: []string{"trigger"}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.SyncTokens("seeded", set); err != nil {
+		t.Fatalf("fold onto a seed namespace: %v", err)
+	}
+	if _, ok := seed.Authenticate("seeded", "seed-secret"); ok {
+		t.Error("seed plaintext still authenticates after the hash swap")
+	}
+	if _, ok := seed.Authenticate("seeded", "her_sk_one00000000000000000000000000000000"); !ok {
+		t.Error("hash key refused after the seed swap")
+	}
+}
+
+// APP-M1-11: the same-set comparator's refusal arms, exercised directly
+// — the SyncTokens-level test only reaches the length arm, because a
+// store fold can never carry a false-valued scope and a plaintext seed
+// namespace trips the length gate before the per-token loop.
+func TestTokensMatchLockedComparatorArms(t *testing.T) {
+	one := hashOf("her_sk_cmp000000000000000000000000000000000")
+	scopes := scopesFor(t, "trigger", "query")
+	cur := []Token{{Secret: one, Hashed: true, Scopes: scopes}}
+	if !tokensMatchLocked(cur, []HashToken{{SecretHash: one, Scopes: scopes}}) {
+		t.Error("identical set refused")
+	}
+	if tokensMatchLocked(cur, nil) {
+		t.Error("length mismatch passed")
+	}
+	// A plaintext seed namespace never matches a hash fold.
+	plain := []Token{{Secret: "seed-secret", Scopes: scopes}}
+	if tokensMatchLocked(plain, []HashToken{{SecretHash: one, Scopes: scopes}}) {
+		t.Error("plaintext namespace matched a hash fold")
+	}
+	if tokensMatchLocked(cur, []HashToken{{SecretHash: hashOf("other"), Scopes: scopes}}) {
+		t.Error("unknown hash matched")
+	}
+	// Equal length, different scope keys.
+	if tokensMatchLocked(cur, []HashToken{{SecretHash: one, Scopes: scopesFor(t, "trigger", "config")}}) {
+		t.Error("different scope keys matched")
+	}
+	// Same key set with a drifted value — only constructible directly,
+	// NewScopes cannot produce a false entry.
+	if scopesEqual(scopes, Scopes{ScopeTrigger: true, ScopeQuery: false}) {
+		t.Error("false-valued scope compared equal")
+	}
+	if !scopesEqual(scopes, Scopes{ScopeQuery: true, ScopeTrigger: true}) {
+		t.Error("reordered equal scopes compared unequal")
+	}
+}
