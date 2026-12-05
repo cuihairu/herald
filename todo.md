@@ -50,6 +50,7 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 - [ ] APP-M1-09 [P0] 为 App API 配置独立域名及 APISIX 入口。使用显式路由清单、TLS 与基本入口限流，保持现有路径和 SDK base URL 用法。验证 App 路由可访问，管理面、登录注册和 Worker 控制路由留在各自入口，后端仅供预期的内部流量访问。部署约定见[设计 §2.4](docs/design/app-platform.md#24-独立-app-api-与水平扩展)。
 - [ ] APP-M1-10 [P0] 在 Herald 鉴权成功后用 Redis 按 AppID 和操作组限速，支持默认配额与单 App 覆盖。验证触发路由共用桶、查询与配置配额独立、两把轮换凭证共用桶、鉴权失败不扣 App 配额、超限 `429` 带 `Retry-After` 及 Redis 故障返回 `503` 并可观测。
 - [ ] APP-M1-11 [P0，多副本前置] 拆分 API、Console、Worker 和定时任务的运行职责，保留单进程部署。对开放路由使用共享队列、状态存储或统一编排。用两个 API 副本验证 App 配额全局一致且跨 App 隔离、创建与吊销即时生效、同一事件跨副本重试不会重复入队，并覆盖入队失败后重试与副本重启。
+- [x] APP-DOC-MIG [P1] 单机 sqlite→PG 数据迁移路径文档 `docs/design/app-platform-migration.md`（APP-M1-07 配套，用户令）：六表+存量两表字段映射逐字段对拍、BOOLEAN/JSONB/BIGINT 转换规则、Go 迁移骨架（分批 1000+幂等 upsert+行数对账差异报告）、影子同步/停机切换/回滚（sqlite 只读保留 ≥7 天）、按 app_events.id 续传的失败恢复（`ba9e885`，合并自 imac 线 cc6118f；证据：映射表每行三处核对（sqlite/PG 迁移脚本行号+Go 读写面 file:line），全部引用经 python 脚本机械对拍实际文件内容，修正 4 处漂移；「布尔/JSON 列产品面尚无读写」断言经 grep 核实（仅 PG 集成测试触达）；api_keys.revoked PG 侧保持 INTEGER 特例与 store.go 对拍；迁移工具实作与实库演练不在本项范围，属后续工作——待 Linux 窗口）
 
 ### M2 注册、授权与最小自助界面
 
