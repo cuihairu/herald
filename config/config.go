@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cuihairu/herald/core/appratelimit"
 	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/dedup"
@@ -139,6 +140,10 @@ type Config struct {
 	// cleanup job ages app_events/app_deliveries rows out after
 	// retention_days (default 7).
 	History HistoryConfig `yaml:"history"`
+	// AppRateLimit configures the Redis rate limiting of the §13.1 app face
+	// per app and operation group (APP-M1-10). Disabled (the zero value)
+	// leaves the face unthrottled and never contacts Redis.
+	AppRateLimit appratelimit.Config `yaml:"app_rate_limit"`
 	// Sources configures the §8 来源适配器 (关系详设): the platform entry
 	// points that converge follow/unfollow/check actions onto the
 	// registries. Disabled (the zero value) keeps every source endpoint
@@ -650,6 +655,7 @@ func (c *Config) ExpandEnv() {
 	c.Sources.WeChatMP.Token = expandEnv(c.Sources.WeChatMP.Token)
 	c.Queue.Redis.Password = expandEnv(c.Queue.Redis.Password)
 	c.Digest.RedisPassword = expandEnv(c.Digest.RedisPassword)
+	c.AppRateLimit.Password = expandEnv(c.AppRateLimit.Password)
 	if c.RulesState != nil {
 		c.RulesState.Password = expandEnv(c.RulesState.Password)
 	}
@@ -716,6 +722,16 @@ func (c *Config) Validate() error {
 	}
 	if c.History.RetentionDays < 0 {
 		return fmt.Errorf("history.retention_days %d is negative", c.History.RetentionDays)
+	}
+	// The app face's Redis quota (APP-M1-10): an enabled section must name a
+	// resolvable backend password and non-negative quotas, otherwise the
+	// face would silently run unthrottled or with a literal "$VAR" secret.
+	// A dead Redis is refused at limiter construction, not here.
+	if c.AppRateLimit.Enabled && unresolvedEnv(c.AppRateLimit.Password) {
+		return fmt.Errorf("app_rate_limit.password %q is an unresolved environment reference; set the variable or configure a literal password", c.AppRateLimit.Password)
+	}
+	if err := c.AppRateLimit.Validate(); err != nil {
+		return err
 	}
 	// The worker management channel drives register/heartbeat/ack/event and
 	// hub mutation. Binding it beyond loopback without a shared token lets
