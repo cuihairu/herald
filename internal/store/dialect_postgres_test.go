@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/auth"
 )
 
@@ -278,5 +279,114 @@ func TestPostgresCreateUser(t *testing.T) {
 	}
 	if err := db.CreateUser("pg-m2-01@example.test", "$2$other", UserStatusActive); !errors.Is(err, auth.ErrUsernameTaken) {
 		t.Fatalf("duplicate on pg: expected auth.ErrUsernameTaken, got %v", err)
+	}
+}
+
+// TestPostgresConcurrentRotationCeiling (APP-M1-08): N concurrent mints
+// against one app must land at most two active secrets — the READ
+// COMMITTED count race is closed by the per-app advisory lock, and the
+// surviving keys round-trip through the loader (restart consistency:
+// a fresh registry authenticates exactly the rows the store holds).
+func TestPostgresConcurrentRotationCeiling(t *testing.T) {
+	dsn := os.Getenv(pgTestDSNEnv)
+	if dsn == "" {
+		dsn = pgTestDSNDefault
+	}
+	if !postgresReachable(t, dsn) {
+		t.Skipf("postgres unreachable at %s (start deploy/postgres-compose.yml to run this leg)", dsn)
+	}
+
+	db, err := OpenDialect(DialectPostgres, dsn)
+	if err != nil {
+		t.Fatalf("OpenDialect(postgres): %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.sql.Exec(`TRUNCATE TABLE users, apps, app_secrets, api_keys, user_credentials CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	// The postgres FK wants a real owner row.
+	if _, err := db.sql.Exec(
+		`INSERT INTO users (user_id, username, password_hash, status, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		"usr_pg_m108", "m1-08@example.test", "$2$bcrypt-fixture", "active", int64(1700000000),
+	); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	created, err := db.CreateAppWithSecret("usr_pg_m108", "Ceiling App")
+	if err != nil {
+		t.Fatalf("create app: %v", err)
+	}
+	// Drop the birth key so the ceiling allows exactly two concurrent
+	// mints; every further contender must see ErrSecretLimit.
+	if err := db.RevokeAppSecret(created.Info.AppID, "sec_"+sha256Hex(created.Secret)[:16]); err != nil {
+		t.Fatalf("revoke birth: %v", err)
+	}
+
+	const contenders = 8
+	type result struct {
+		secret string
+		err    error
+	}
+	results := make(chan result, contenders)
+	for i := 0; i < contenders; i++ {
+		go func() {
+			minted, err := db.CreateAppSecret(created.Info.AppID)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			results <- result{secret: minted.Secret}
+		}()
+	}
+	var winners []string
+	var limited, other int
+	for i := 0; i < contenders; i++ {
+		r := <-results
+		switch {
+		case r.err == nil:
+			winners = append(winners, r.secret)
+		case errors.Is(r.err, ErrSecretLimit):
+			limited++
+		default:
+			other++
+		}
+	}
+	if other != 0 {
+		t.Fatalf("%d mints failed with unexpected errors", other)
+	}
+	if len(winners) != maxActiveAppSecrets {
+		t.Fatalf("%d concurrent mints landed %d keys, want exactly %d", contenders, len(winners), maxActiveAppSecrets)
+	}
+	if limited != contenders-len(winners) {
+		t.Fatalf("expected %d ceiling refusals, got %d", contenders-len(winners), limited)
+	}
+
+	// Restart consistency: the startup loader fold (appplatform.Load,
+	// which itself reads these rows) rebuilds a fresh registry that
+	// authenticates exactly the keys the store now holds.
+	rows, err := db.RuntimeApps()
+	if err != nil {
+		t.Fatalf("RuntimeApps: %v", err)
+	}
+	reg, err := apps.NewRegistry(nil)
+	if err != nil {
+		t.Fatalf("fresh registry: %v", err)
+	}
+	for _, row := range rows {
+		tokens := make([]apps.HashToken, 0, len(row.Secrets))
+		for _, s := range row.Secrets {
+			tokens = append(tokens, apps.HashToken{SecretHash: s.SecretHash})
+		}
+		if err := reg.AddApp(apps.RuntimeApp{Name: row.AppID, Disabled: row.Disabled}, tokens); err != nil {
+			t.Fatalf("reload fold: %v", err)
+		}
+	}
+	for _, secret := range winners {
+		if _, ok := reg.Authenticate(created.Info.AppID, secret); !ok {
+			t.Errorf("surviving key refuses after reload")
+		}
+	}
+	if _, ok := reg.Authenticate(created.Info.AppID, created.Secret); ok {
+		t.Errorf("revoked birth key authenticates after reload")
 	}
 }

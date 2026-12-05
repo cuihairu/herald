@@ -1,6 +1,9 @@
 package store
 
 import (
+	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 )
 
@@ -127,5 +130,61 @@ func TestDisableAppMarksRow(t *testing.T) {
 	}
 	if err := db.DisableApp("her_missingapp000000"); err == nil {
 		t.Error("disable of an unknown app must fail")
+	}
+}
+
+// APP-M1-08 store faces: CreatedApp/CreatedAppSecret carry the runtime
+// fold inputs (hash + scopes) off the JSON face, and AppSecretHash reads
+// the digest the registry keys revocations by.
+func TestCreatedAppCarriesRuntimeFoldInputs(t *testing.T) {
+	db := tempStore(t)
+	defer func() { _ = db.Close() }()
+
+	// defaultScopes must stay the exact JSON twin of defaultScopesJSON.
+	pinned, err := json.Marshal(defaultScopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(pinned) != defaultScopesJSON {
+		t.Fatalf("defaultScopes %s drifted from defaultScopesJSON %s", pinned, defaultScopesJSON)
+	}
+
+	created, err := db.CreateAppWithSecret("usr_fold", "Fold App")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if created.Hash != sha256Hex(created.Secret) {
+		t.Errorf("CreatedApp.Hash is not sha256(secret)")
+	}
+	if len(created.SecretScopes) != 3 {
+		t.Errorf("birth secret scopes: %v, want the default three", created.SecretScopes)
+	}
+
+	minted, err := db.CreateAppSecret(created.Info.AppID)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	if minted.Hash != sha256Hex(minted.Secret) {
+		t.Errorf("CreatedAppSecret.Hash is not sha256(secret)")
+	}
+
+	hash, err := db.AppSecretHash(created.Info.AppID, minted.ID)
+	if err != nil {
+		t.Fatalf("AppSecretHash: %v", err)
+	}
+	if hash != sha256Hex(minted.Secret) {
+		t.Errorf("AppSecretHash mismatch: %q", hash[:8])
+	}
+	if _, err := db.AppSecretHash(created.Info.AppID, "sec_missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing secret: expected ErrNotFound, got %v", err)
+	}
+
+	// The fold inputs never appear in the JSON response face.
+	raw, err := json.Marshal(minted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), minted.Hash) {
+		t.Errorf("hash leaked into the JSON face: %s", raw)
 	}
 }

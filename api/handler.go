@@ -6,6 +6,7 @@ import (
 
 	"github.com/cuihairu/herald/core"
 	"github.com/cuihairu/herald/core/ack"
+	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/escalation"
 	"github.com/cuihairu/herald/core/feeds"
@@ -37,6 +38,7 @@ type Handler struct {
 	rostersManager   *roster.Manager
 	keysDB           *store.DB
 	consoleDB        *store.DB
+	appRegistry      *apps.Registry
 	ackStore         ack.Store
 	escalation       *escalation.Manager
 	incidents        *incident.Store
@@ -76,6 +78,14 @@ func (h *Handler) SetWebSocketServer(wsServer *websocket.Server) {
 // SetWorkerRegistry sets the shared worker registry for worker status endpoints.
 func (h *Handler) SetWorkerRegistry(registry *worker.Registry) {
 	h.workerRegistry = registry
+}
+
+// SetAppRegistry wires the live §13.1 registry so console mutations
+// (create/rotate/revoke/disable/enable) propagate to App API
+// authentication on the next request without a restart (APP-M1-08).
+// nil keeps console CRUD working with the fold disabled.
+func (h *Handler) SetAppRegistry(registry *apps.Registry) {
+	h.appRegistry = registry
 }
 
 // SetMetrics wires the process metrics sampler for the history endpoint.

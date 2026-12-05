@@ -11,9 +11,59 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/auth"
 	"github.com/cuihairu/herald/internal/store"
 )
+
+// Runtime fold (APP-M1-08): every console mutation below also lands in
+// the running §13.1 registry so the change takes effect on the next App
+// API request, no restart. All folds are best-effort: the store write
+// already committed and the response must reflect it — a nil registry
+// (app auth face off) and ErrUnknownApp/ErrAppExists (pre-restart store
+// rows the loader skipped, seed-collision names) are expected no-ops,
+// and the startup loader fold remains the authority for everything else.
+
+func (h *Handler) foldNewApp(created *store.CreatedApp) {
+	if h.appRegistry == nil {
+		return
+	}
+	scopes, err := apps.NewScopes(created.SecretScopes)
+	if err != nil {
+		return
+	}
+	_ = h.appRegistry.AddApp(apps.RuntimeApp{Name: created.Info.AppID},
+		[]apps.HashToken{{SecretHash: created.Hash, Scopes: scopes}})
+}
+
+func (h *Handler) foldAppSecret(appID string, minted *store.CreatedAppSecret) {
+	if h.appRegistry == nil {
+		return
+	}
+	scopes, err := apps.NewScopes(minted.SecretScopes)
+	if err != nil {
+		return
+	}
+	_ = h.appRegistry.AddToken(appID, apps.HashToken{SecretHash: minted.Hash, Scopes: scopes})
+}
+
+func (h *Handler) foldAppRevoke(appID, secretHash string) {
+	if h.appRegistry == nil {
+		return
+	}
+	h.appRegistry.RevokeToken(appID, secretHash)
+}
+
+func (h *Handler) foldAppStatus(appID string, disabled bool) {
+	if h.appRegistry == nil {
+		return
+	}
+	if disabled {
+		_ = h.appRegistry.DisableApp(appID)
+		return
+	}
+	_ = h.appRegistry.EnableApp(appID)
+}
 
 // consoleCaller resolves the caller of an owner-scoped face. admin=true
 // covers admin JWTs, API keys, and the auth-disabled operator mode (the
@@ -152,6 +202,7 @@ func (h *Handler) consoleCreateApp(w http.ResponseWriter, r *http.Request) {
 		h.respondError(w, http.StatusInternalServerError, "failed to create app")
 		return
 	}
+	h.foldNewApp(created)
 	h.respondJSON(w, &Response{
 		Code:    0,
 		Message: "ok",
@@ -215,6 +266,7 @@ func (h *Handler) HandleConsoleAppSecrets(w http.ResponseWriter, r *http.Request
 		h.respondError(w, http.StatusInternalServerError, "failed to rotate app secret")
 		return
 	}
+	h.foldAppSecret(r.PathValue("id"), created)
 	h.respondJSON(w, &Response{Code: 0, Message: "ok", Data: created})
 }
 
@@ -233,13 +285,26 @@ func (h *Handler) HandleConsoleAppSecretByID(w http.ResponseWriter, r *http.Requ
 	if _, ok := h.consoleAppForCaller(w, r, r.PathValue("id")); !ok {
 		return
 	}
-	if err := h.consoleDB.RevokeAppSecret(r.PathValue("id"), r.PathValue("sid")); err != nil {
+	appID, sid := r.PathValue("id"), r.PathValue("sid")
+	// The registry keys tokens by digest and the masked list face carries
+	// none, so read the hash before the store flip. A missing row lets
+	// the revoke answer 404 below; a stale fold is harmless because the
+	// store read stays the authority on every request.
+	secretHash, herr := h.consoleDB.AppSecretHash(appID, sid)
+	if herr != nil && !errors.Is(herr, store.ErrNotFound) {
+		h.respondError(w, http.StatusInternalServerError, "failed to read app secret")
+		return
+	}
+	if err := h.consoleDB.RevokeAppSecret(appID, sid); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			h.respondError(w, http.StatusNotFound, "secret not found: "+r.PathValue("sid"))
 			return
 		}
 		h.respondError(w, http.StatusInternalServerError, "failed to revoke app secret")
 		return
+	}
+	if herr == nil {
+		h.foldAppRevoke(appID, secretHash)
 	}
 	h.respondJSON(w, &Response{Code: 0, Message: "ok"})
 }
@@ -260,7 +325,8 @@ func (h *Handler) HandleConsoleAppStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var err error
-	if strings.HasSuffix(r.URL.Path, "/disable") {
+	disabling := strings.HasSuffix(r.URL.Path, "/disable")
+	if disabling {
 		err = h.consoleDB.DisableApp(r.PathValue("id"))
 	} else {
 		err = h.consoleDB.EnableApp(r.PathValue("id"))
@@ -273,6 +339,7 @@ func (h *Handler) HandleConsoleAppStatus(w http.ResponseWriter, r *http.Request)
 		h.respondError(w, http.StatusInternalServerError, "failed to set app status")
 		return
 	}
+	h.foldAppStatus(r.PathValue("id"), disabling)
 	app, err := h.consoleDB.AppByAppID(r.PathValue("id"))
 	if err != nil {
 		h.respondError(w, http.StatusInternalServerError, "failed to load app")

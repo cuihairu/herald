@@ -248,3 +248,35 @@ func TestRuntimeConcurrentReadWrite(t *testing.T) {
 func RuntimeTestAppID(i int) string {
 	return fmt.Sprintf("her_%016d", i)
 }
+
+// EnableApp returns a disabled namespace to the authentication path
+// (APP-M1-08 console enable fold); unknown apps stay an error.
+func TestEnableAppRestoresAuthentication(t *testing.T) {
+	r, err := NewRegistry(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := "her_sk_enable00000000000000000000000000000000"
+	if err := r.AddApp(RuntimeApp{Name: "her_e", Disabled: true}, []HashToken{
+		{SecretHash: hashOf(plain), Scopes: scopesFor(t, "trigger")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.Authenticate("her_e", plain); ok {
+		t.Fatal("disabled app authenticated before enable")
+	}
+	if err := r.EnableApp("her_e"); err != nil {
+		t.Fatalf("EnableApp: %v", err)
+	}
+	if _, ok := r.Authenticate("her_e", plain); !ok {
+		t.Error("enabled app refuses its credential")
+	}
+	// Re-enable is a no-op, and the unknown name is an error like
+	// DisableApp's.
+	if err := r.EnableApp("her_e"); err != nil {
+		t.Errorf("re-enable: %v", err)
+	}
+	if err := r.EnableApp("her_missing"); !errors.Is(err, ErrUnknownApp) {
+		t.Errorf("unknown app: expected ErrUnknownApp, got %v", err)
+	}
+}

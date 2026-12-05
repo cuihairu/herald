@@ -117,6 +117,19 @@ func (r *Registry) DisableApp(app string) error {
 	return nil
 }
 
+// EnableApp returns a disabled namespace to the authentication path.
+// Unknown apps are an error; enabling an active app is a no-op.
+func (r *Registry) EnableApp(app string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, ok := r.apps[app]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownApp, app)
+	}
+	a.disabled = false
+	return nil
+}
+
 // checkTokenFreeLocked refuses a hash that any registered app already
 // holds. Callers hold r.mu for writing.
 func (r *Registry) checkTokenFreeLocked(secretHash, app string) error {

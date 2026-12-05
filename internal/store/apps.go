@@ -34,8 +34,11 @@ const (
 const crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 // defaultScopesJSON is the seed app credential scope set (design §2.1:
-// "scopes 沿用现有三值不动").
+// "scopes 沿用现有三值不动"). defaultScopes is its structured twin for
+// the runtime fold; a test pins the two together so they cannot drift.
 const defaultScopesJSON = `["trigger","query","config"]`
+
+var defaultScopes = []string{"trigger", "query", "config"}
 
 // App is the stored view of a registered app.
 type App struct {
@@ -48,10 +51,15 @@ type App struct {
 }
 
 // CreatedApp pairs the app view with the plaintext secret, which the API
-// returns exactly once at creation time.
+// returns exactly once at creation time. Hash and SecretScopes are the
+// runtime-fold inputs (APP-M1-08): the console handler registers the new
+// namespace and its birth credential in the live registry without
+// re-deriving them. They are not part of the JSON response face.
 type CreatedApp struct {
-	Info   App    `json:"info"`
-	Secret string `json:"secret"`
+	Info         App      `json:"info"`
+	Secret       string   `json:"secret"`
+	Hash         string   `json:"-"`
+	SecretScopes []string `json:"-"`
 }
 
 // GenerateAppID mints a public app identifier: "her_" plus 16 crockford
@@ -153,7 +161,9 @@ func (db *DB) CreateAppWithSecret(ownerUserID, displayName string) (*CreatedApp,
 				Status:      "enabled",
 				CreatedAt:   time.Unix(createdAt, 0),
 			},
-			Secret: plainSecret,
+			Secret:       plainSecret,
+			Hash:         secretHash,
+			SecretScopes: defaultScopes,
 		}, nil
 	}
 	return nil, fmt.Errorf("store: create app: no unique appid after %d attempts", appIDAttempts)

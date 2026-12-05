@@ -153,17 +153,11 @@ func TestConsoleAppsIntegrationPostgres(t *testing.T) {
 	if ok, err := db.VerifyAppSecret(appID, rotatedSecret); !ok || err != nil {
 		t.Errorf("rotated key lost: ok=%v err=%v", ok, err)
 	}
-	// The registry mirror propagates through the runtime mutation face
-	// (the store is the truth; a live wiring drives RevokeToken/AddToken
-	// off the store writes, and a restart goes through the loader).
-	reg.RevokeToken(appID, pgHashHex(t, secret))
-	scopes, err := apps.NewScopes([]string{"trigger", "query", "config"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.AddToken(appID, apps.HashToken{SecretHash: pgHashHex(t, rotatedSecret), Scopes: scopes}); err != nil {
-		t.Fatalf("attach rotated token to the registry: %v", err)
-	}
+	// The live wiring (APP-M1-08) already folded the store writes into
+	// the shared registry: the HTTP rotate attached the replacement and
+	// the revocation dropped the birth key. Re-attaching the rotated
+	// hash would trip the registry's reuse guard, so assert the
+	// propagated state; a restart propagates through the loader.
 	if _, ok := reg.Authenticate(appID, secret); ok {
 		t.Error("revoked key still authenticates in the registry")
 	}

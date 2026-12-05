@@ -180,6 +180,9 @@ func NewServer(config *Config) *Server {
 	handler := NewHandler(notificationSvc, config.Runtime, config.TemplateManager)
 	handler.SetQueue(config.Queue)
 	handler.SetWorkerRegistry(config.WorkerRegistry)
+	// APP-M1-08: console mutations fold into the same registry the App
+	// API authenticates against.
+	handler.SetAppRegistry(config.Apps)
 	if config.Metrics != nil {
 		handler.SetMetrics(config.Metrics)
 	}
