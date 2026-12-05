@@ -74,6 +74,38 @@ func (db *DB) AppEventsByApp(appID string, limit int) ([]*AppEvent, error) {
 	return out, rows.Err()
 }
 
+// appDeliveryColumns is the shared row shape of the app_deliveries reads.
+const appDeliveryColumns = `SELECT id, app_id, provider, status, level, retry_count, last_error,
+	audience_id, category, source, event_id, created_at, updated_at
+	FROM app_deliveries`
+
+// scanAppDelivery shares the row shape between the by-id, by-event and
+// by-filter reads. sql.ErrNoRows maps to ErrNotFound for the by-id face;
+// the list faces never see it.
+func scanAppDelivery(row interface{ Scan(...any) error }) (*AppDelivery, error) {
+	var (
+		d                    AppDelivery
+		provider, status     sql.NullString
+		level, lastErr       sql.NullString
+		audience, category   sql.NullString
+		source, evID         sql.NullString
+		createdAt, updatedAt int64
+	)
+	if err := row.Scan(&d.ID, &d.AppID, &provider, &status, &level, &d.RetryCount,
+		&lastErr, &audience, &category, &source, &evID, &createdAt, &updatedAt,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("store: app delivery scan: %w", err)
+	}
+	d.Provider, d.Status, d.Level, d.LastError = provider.String, status.String, level.String, lastErr.String
+	d.AudienceID, d.Category, d.Source, d.EventID = audience.String, category.String, source.String, evID.String
+	d.CreatedAt = time.Unix(createdAt, 0).UTC()
+	d.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+	return &d, nil
+}
+
 // AppDeliveriesByEvent resolves one event's fanout: every delivery task
 // the event folded into, linked through app_deliveries.event_id. The
 // empty result is the interception answer — the event row exists, the
@@ -82,9 +114,7 @@ func (db *DB) AppDeliveriesByEvent(appID, eventID string, limit int) ([]*AppDeli
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := db.query(`SELECT id, app_id, provider, status, level, retry_count, last_error,
-		audience_id, category, source, event_id, created_at, updated_at
-		FROM app_deliveries WHERE app_id = ? AND event_id = ?
+	rows, err := db.query(appDeliveryColumns+` WHERE app_id = ? AND event_id = ?
 		ORDER BY created_at ASC, id ASC LIMIT ?`, appID, eventID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: app deliveries by event %s/%s: %w", appID, eventID, err)
@@ -92,24 +122,11 @@ func (db *DB) AppDeliveriesByEvent(appID, eventID string, limit int) ([]*AppDeli
 	defer rows.Close()
 	var out []*AppDelivery
 	for rows.Next() {
-		var (
-			d                    AppDelivery
-			provider, status     sql.NullString
-			level, lastErr       sql.NullString
-			audience, category   sql.NullString
-			source, evID         sql.NullString
-			createdAt, updatedAt int64
-		)
-		if err := rows.Scan(&d.ID, &d.AppID, &provider, &status, &level, &d.RetryCount,
-			&lastErr, &audience, &category, &source, &evID, &createdAt, &updatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("store: app deliveries by event %s/%s: %w", appID, eventID, err)
+		d, err := scanAppDelivery(rows)
+		if err != nil {
+			return nil, err
 		}
-		d.Provider, d.Status, d.Level, d.LastError = provider.String, status.String, level.String, lastErr.String
-		d.AudienceID, d.Category, d.Source, d.EventID = audience.String, category.String, source.String, evID.String
-		d.CreatedAt = time.Unix(createdAt, 0).UTC()
-		d.UpdatedAt = time.Unix(updatedAt, 0).UTC()
-		out = append(out, &d)
+		out = append(out, d)
 	}
 	return out, rows.Err()
 }

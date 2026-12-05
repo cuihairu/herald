@@ -674,7 +674,7 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		Audit:               auditStore,
 		Apps:                appRegistry,
 		AppRateLimit:        appRateLimit,
-		AppEvents:           credStore,
+		AppHistory:          credStore,
 		SourceSurfaces:      surfaces,
 		SourceBot: api.BotSourceConfig{
 			Secret:   cfg.Sources.Bot.Secret,

@@ -1,7 +1,6 @@
 package store
 
 import (
-	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -120,27 +119,117 @@ func (db *DB) SaveAppDeliveries(batch []*AppDelivery) error {
 // face for the async writer (and the seed of the §3.3 query faces).
 func (db *DB) AppDeliveryByID(id string) (*AppDelivery, error) {
 	row := db.queryRow(
-		`SELECT id, app_id, provider, status, level, retry_count, last_error,
-			audience_id, category, source, event_id, created_at, updated_at
-		 FROM app_deliveries WHERE id = ?`, id,
+		appDeliveryColumns+` WHERE id = ?`, id,
 	)
-	var (
-		d                                AppDelivery
-		provider, status, level, lastErr sql.NullString
-		audience, category, source, evID sql.NullString
-		createdAt, updatedAt             int64
-	)
-	if err := row.Scan(&d.ID, &d.AppID, &provider, &status, &level, &d.RetryCount,
-		&lastErr, &audience, &category, &source, &evID, &createdAt, &updatedAt,
-	); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrNotFound
+	return scanAppDelivery(row)
+}
+
+// AppDeliveryFilter carries the §13.4 query dimensions the merged read
+// (APP-M3-03) applies to the persisted half. Field semantics mirror the
+// memory hot window's deliverystore.Filter exactly — Since/Until bound
+// created_at, so the union of both halves filters on the same stamp.
+type AppDeliveryFilter struct {
+	Status     string
+	Provider   string
+	Level      string
+	AudienceID string
+	Category   string
+	Source     string
+	Since      time.Time
+	Until      time.Time
+}
+
+// appDeliveryMergeCap bounds one merged read's database half. The hot
+// window is bounded by its own ring; without a cap the persisted half
+// (7-day retention) could outgrow the merge on a loud app. A read past
+// the cap truncates the oldest rows — the history stays queryable, the
+// newest rows always win the sort.
+const appDeliveryMergeCap = 10000
+
+// ListAppDeliveries reads the persisted half of the merged query face:
+// every snapshot matching the filter, newest first with the task ID as
+// the deterministic tiebreak (the same order the api-side merge applies
+// across both halves). A nil filter lists everything.
+func (db *DB) ListAppDeliveries(f *AppDeliveryFilter) ([]*AppDelivery, error) {
+	q := appDeliveryColumns
+	var args []any
+	if f != nil {
+		var where []string
+		add := func(cond, val string) {
+			where = append(where, cond)
+			args = append(args, val)
 		}
-		return nil, fmt.Errorf("store: app delivery %s: %w", id, err)
+		if f.Status != "" {
+			add("status = ?", f.Status)
+		}
+		if f.Provider != "" {
+			add("provider = ?", f.Provider)
+		}
+		if f.Level != "" {
+			add("level = ?", f.Level)
+		}
+		if f.AudienceID != "" {
+			add("audience_id = ?", f.AudienceID)
+		}
+		if f.Category != "" {
+			add("category = ?", f.Category)
+		}
+		if f.Source != "" {
+			add("source = ?", f.Source)
+		}
+		if !f.Since.IsZero() {
+			where = append(where, "created_at >= ?")
+			args = append(args, f.Since.Unix())
+		}
+		if !f.Until.IsZero() {
+			where = append(where, "created_at <= ?")
+			args = append(args, f.Until.Unix())
+		}
+		if len(where) > 0 {
+			q += " WHERE " + strings.Join(where, " AND ")
+		}
 	}
-	d.Provider, d.Status, d.Level, d.LastError = provider.String, status.String, level.String, lastErr.String
-	d.AudienceID, d.Category, d.Source, d.EventID = audience.String, category.String, source.String, evID.String
-	d.CreatedAt = time.Unix(createdAt, 0).UTC()
-	d.UpdatedAt = time.Unix(updatedAt, 0).UTC()
-	return &d, nil
+	args = append(args, appDeliveryMergeCap)
+	rows, err := db.query(q+` ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: app deliveries list: %w", err)
+	}
+	defer rows.Close()
+	var out []*AppDelivery
+	for rows.Next() {
+		d, err := scanAppDelivery(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// ToStore projects a persisted snapshot back onto the state-machine
+// record so the merged read answers one wire shape. The lifecycle fields
+// the history does not persist (max attempts, next retry stamp) come
+// back zero — they describe the retry loop, not the terminal state.
+func (a *AppDelivery) ToStore() *deliverystore.Delivery {
+	if a == nil {
+		return nil
+	}
+	created, updated := a.CreatedAt, a.UpdatedAt
+	if created.IsZero() && !updated.IsZero() {
+		created = updated
+	}
+	return &deliverystore.Delivery{
+		ID:         a.ID,
+		Provider:   a.Provider,
+		Status:     a.Status,
+		Level:      a.Level,
+		RetryCount: a.RetryCount,
+		LastError:  a.LastError,
+		AudienceID: a.AudienceID,
+		Category:   a.Category,
+		Source:     a.Source,
+		EventID:    a.EventID,
+		CreatedAt:  created,
+		UpdatedAt:  updated,
+	}
 }

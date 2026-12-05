@@ -122,6 +122,38 @@ func TestPersisterBatchFlushesWithoutClose(t *testing.T) {
 	_ = p.Close(context.Background())
 }
 
+// The drain path flushes in batch-sized chunks: a near-full channel at
+// shutdown lands as several bounded transactions, not one oversized
+// write. Driven synchronously (channel stuffed, no writer goroutine) so
+// the chunking is deterministic instead of a shutdown-timing roll.
+func TestPersisterDrainFlushesInBatchChunks(t *testing.T) {
+	db := newPersistDB(t)
+	p := NewDeliveryPersister(db, 9)
+	p.batchSize = 4
+	for i := 0; i < 9; i++ {
+		task := appTask("drain-" + string(rune('0'+i)))
+		task.Status = core.StatusDelivered
+		d := AppDeliveryFromStore(deliverystore.NewDelivery(task))
+		if d == nil {
+			t.Fatalf("task %s not projectable", task.ID)
+		}
+		p.ch <- d
+	}
+	batch := make([]*AppDelivery, 0, p.batchSize)
+	p.drain(&batch)
+
+	for i := 0; i < 9; i++ {
+		id := "drain-" + string(rune('0'+i))
+		got, err := db.AppDeliveryByID(id)
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if got.Status != "delivered" {
+			t.Fatalf("%s: %+v", id, got)
+		}
+	}
+}
+
 // A full buffer must never block the delivery chain: with the writer
 // stopped, overflow is dropped and counted.
 func TestPersisterDropsOnFullBuffer(t *testing.T) {

@@ -212,6 +212,132 @@ func TestAppEventFacesSurfaceStoreFaults(t *testing.T) {
 	}
 }
 
+// APP-M3-03: the persisted half of the merged query face — every §13.4
+// dimension filters, the order is updated_at DESC with the task ID as
+// the deterministic tiebreak, and the created_at window bounds the same
+// stamp the memory hot window filters on.
+func TestListAppDeliveriesFiltersAndOrder(t *testing.T) {
+	db := newEventsDB(t)
+	base := time.Unix(1764900000, 0)
+	mk := func(id, app, status, aud, cat, prov string, age time.Duration, updated time.Duration) *AppDelivery {
+		return &AppDelivery{ID: id, AppID: app, Provider: prov, Status: status,
+			Level: "error", AudienceID: aud, Category: cat, Source: "app:" + app,
+			EventID:   "evt-" + id,
+			CreatedAt: base.Add(age), UpdatedAt: base.Add(age + updated)}
+	}
+	seed := []*AppDelivery{
+		mk("d-old", "demo", "failed", "user.alice", "deploy", "webhook", 3*time.Hour, 0),
+		mk("d-mid", "demo", "delivered", "user.alice", "deploy", "webhook", 2*time.Hour, 0),
+		mk("d-new", "demo", "delivered", "user.bob", "deploy", "email", 1*time.Hour, 0),
+		mk("d-other", "other", "delivered", "user.alice", "deploy", "webhook", 1*time.Hour, 0),
+		mk("d-dead", "demo", "dead", "user.alice", "billing", "sms", 30*time.Minute, 0),
+	}
+	// d-old carries the oldest updated_at but the tiebreak must be
+	// proven: give two rows the same updated_at stamp.
+	seed[0].UpdatedAt = seed[1].UpdatedAt
+	if err := db.SaveAppDeliveries(seed); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Unfiltered: newest first; the tied pair splits by id DESC
+	// ("d-old" > "d-mid" lexicographically).
+	got, err := db.ListAppDeliveries(nil)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	var ids []string
+	for _, d := range got {
+		ids = append(ids, d.ID)
+	}
+	if len(ids) != 5 || ids[0] != "d-old" || ids[1] != "d-mid" || ids[2] != "d-other" ||
+		ids[3] != "d-new" || ids[4] != "d-dead" {
+		t.Fatalf("order: want [d-old d-mid d-other d-new d-dead], got %v", ids)
+	}
+
+	if got, err = db.ListAppDeliveries(&AppDeliveryFilter{Status: "delivered"}); err != nil {
+		t.Fatalf("status list: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("status=delivered: want 3, got %v", ids)
+	}
+	if got, err = db.ListAppDeliveries(&AppDeliveryFilter{Source: "app:demo", Category: "deploy", AudienceID: "user.alice"}); err != nil {
+		t.Fatalf("dims list: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != "d-old" || got[1].ID != "d-mid" {
+		t.Fatalf("demo/deploy/alice: want [d-old d-mid], got %v", ids)
+	}
+	if got, err = db.ListAppDeliveries(&AppDeliveryFilter{Provider: "email"}); err != nil {
+		t.Fatalf("provider list: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "d-new" {
+		t.Fatalf("provider=email: want [d-new], got %v", ids)
+	}
+	seed[4].Level = "warn"
+	if err := db.SaveAppDeliveries(seed[4:]); err != nil {
+		t.Fatalf("relevel: %v", err)
+	}
+	if got, err = db.ListAppDeliveries(&AppDeliveryFilter{Level: "warn"}); err != nil {
+		t.Fatalf("level list: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "d-dead" {
+		t.Fatalf("level=warn: want [d-dead], got %v", ids)
+	}
+
+	got, err = db.ListAppDeliveries(&AppDeliveryFilter{
+		Since: base.Add(-1 * time.Hour), Until: base.Add(2 * time.Hour)})
+	if err != nil {
+		t.Fatalf("window list: %v", err)
+	}
+	// created_at in [-1h, +2h] inclusive: d-mid (+2h, on the boundary),
+	// d-new (+1h), d-other (+1h), d-dead (+30m) — d-old (+3h) is out.
+	if len(got) != 4 || got[0].ID != "d-mid" || got[1].ID != "d-other" ||
+		got[2].ID != "d-new" || got[3].ID != "d-dead" {
+		t.Fatalf("window: want [d-mid d-other d-new d-dead], got %v", ids)
+	}
+
+	// The projection restores the state-machine shape the wire contract
+	// carries.
+	row := got[0].ToStore()
+	if row.Source != "app:demo" && row.Source != "app:other" {
+		t.Fatalf("projection lost the source: %+v", row)
+	}
+	if row.EventID != "evt-"+row.ID || row.CreatedAt.IsZero() || row.UpdatedAt.IsZero() {
+		t.Fatalf("projection fields: %+v", row)
+	}
+	// A snapshot carrying only the terminal stamp (the defensive shape
+	// the upsert never writes) projects created = updated.
+	orphan := (&AppDelivery{ID: "d-orphan", UpdatedAt: base}).ToStore()
+	if !orphan.CreatedAt.Equal(base) || !orphan.UpdatedAt.Equal(base) {
+		t.Fatalf("created fallback: %+v", orphan)
+	}
+	if (*AppDelivery)(nil).ToStore() != nil {
+		t.Fatal("nil projection must stay nil")
+	}
+}
+
+// The merged-read fault arms: a storage failure and the row-shape faults
+// surface on the list face.
+func TestListAppDeliveriesFaultArms(t *testing.T) {
+	boom := errors.New("storage offline")
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom))
+	if _, err := db.ListAppDeliveries(&AppDeliveryFilter{Status: "delivered"}); !errors.Is(err, boom) {
+		t.Fatalf("list fault: %v", err)
+	}
+
+	badStamp := make([]driver.Value, 13)
+	badStamp[11] = "not-a-timestamp"
+	db, _ = scriptDB(t, DialectSQLite, stepRows(badStamp))
+	if _, err := db.ListAppDeliveries(nil); err == nil {
+		t.Fatal("undecodable stamp must surface")
+	}
+
+	db, _ = scriptDB(t, DialectSQLite,
+		stepRowsNextErr(badStamp, errors.New("iterating offline")))
+	if _, err := db.ListAppDeliveries(nil); err == nil {
+		t.Fatal("iteration fault must surface")
+	}
+}
+
 // The row-shape arms: a stamp the scanner cannot decode, and an
 // iteration error after the first row, surface on both read faces.
 func TestAppEventReadsSurfaceScanFaults(t *testing.T) {

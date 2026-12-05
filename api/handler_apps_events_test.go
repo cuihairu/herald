@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cuihairu/herald/core/audience"
+	"github.com/cuihairu/herald/core/deliverystore"
 	"github.com/cuihairu/herald/internal/store"
 )
 
@@ -193,7 +195,7 @@ func TestAppDispatchPersistsEvents(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	e := dispatchEnv(t, func(c *Config) { c.AppEvents = db })
+	e := dispatchEnv(t, func(c *Config) { c.AppHistory = db })
 	trigger := map[string]string{"Authorization": "Bearer demo-app-trigger"}
 	reg := map[string]string{"Authorization": "Bearer demo-app-full"}
 	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, reg); code != 200 {
@@ -280,7 +282,7 @@ func TestAppDispatchPersistsEvents(t *testing.T) {
 		t.Fatalf("open closed store: %v", err)
 	}
 	_ = closed.Close()
-	e = dispatchEnv(t, func(c *Config) { c.AppEvents = closed })
+	e = dispatchEnv(t, func(c *Config) { c.AppHistory = closed })
 	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, reg); code != 200 {
 		t.Fatalf("category register on the dead-store env: got %d", code)
 	}
@@ -301,5 +303,218 @@ func TestAppDispatchNilEventStore(t *testing.T) {
 	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
 		`{"category":"alerts","audiences":["alice"]}`, map[string]string{"Authorization": "Bearer demo-app-trigger"}); code != 200 {
 		t.Fatal("dispatch without event history must still deliver")
+	}
+}
+
+// APP-M3-03: the §13.4 delivery query answers the union of the memory
+// hot window and the persisted history — deduped by task ID with the
+// newer stamp winning, one stable order across both halves, the wire
+// contract (total/offset/limit/deliveries with the delivery-store row
+// shape) unchanged.
+func TestAppDeliveriesMergedFace(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "herald.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	e := dispatchEnv(t, func(c *Config) { c.AppHistory = db })
+	trigger := map[string]string{"Authorization": "Bearer demo-app-trigger"}
+	full := map[string]string{"Authorization": "Bearer demo-app-full"}
+	if code, _ := e.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, full); code != 200 {
+		t.Fatalf("category register: got %d", code)
+	}
+
+	// One live task: dispatch and walk it through the real deliver path
+	// so the memory hot window holds its terminal row.
+	code, body := e.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+		`{"category":"alerts","audiences":["alice"],"dedup_key":"k1","event_id":"evt-live"}`, trigger)
+	if code != 200 {
+		t.Fatalf("dispatch: got %d %v", code, body)
+	}
+	liveID := ""
+	for _, id := range body["data"].(map[string]any)["task_ids"].([]any) {
+		liveID, _ = id.(string)
+	}
+	if liveID == "" {
+		t.Fatalf("no task id in %v", body)
+	}
+	for e.queue.Size() > 0 {
+		task, err := e.queue.Pop(context.Background())
+		if err != nil || task == nil {
+			break
+		}
+		if err := e.runtime.Deliver(context.Background(), task); err != nil {
+			t.Fatalf("deliver queued task: %v", err)
+		}
+		_ = e.queue.Ack(context.Background(), task.ID)
+	}
+
+	// The history half: an older snapshot of the same task (the shape a
+	// restart leaves behind) plus two rows the hot window never held.
+	base := time.Now().Add(-6 * time.Hour)
+	older := &store.AppDelivery{ID: liveID, AppID: "demo-app", Provider: "email",
+		Status: "delivered", AudienceID: "alice", Category: "alerts",
+		Source: "app:demo-app", EventID: "evt-live",
+		CreatedAt: base, UpdatedAt: base}
+	hist := []*store.AppDelivery{
+		older,
+		{ID: "d-hist-1", AppID: "demo-app", Provider: "email", Status: "failed",
+			AudienceID: "alice", Category: "alerts", Source: "app:demo-app",
+			EventID: "evt-hist-1", CreatedAt: base, UpdatedAt: base},
+		{ID: "d-hist-2", AppID: "demo-app", Provider: "email", Status: "dead",
+			AudienceID: "bob", Category: "alerts", Source: "app:demo-app",
+			EventID: "evt-hist-2", CreatedAt: base.Add(-time.Hour), UpdatedAt: base.Add(-time.Hour)},
+	}
+	if err := db.SaveAppDeliveries(hist); err != nil {
+		t.Fatalf("seed history: %v", err)
+	}
+
+	// The merged union: 3 rows, the shared ID counted once.
+	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries", "", full)
+	if code != 200 {
+		t.Fatalf("deliveries: got %d", code)
+	}
+	data := body["data"].(map[string]any)
+	if data["total"].(float64) != 3 {
+		t.Fatalf("total: want 3 (memory row + 2 history rows), got %v", data["total"])
+	}
+	rows, _ := data["deliveries"].([]any)
+	if len(rows) != 3 {
+		t.Fatalf("page: want 3 rows, got %d", len(rows))
+	}
+	// Newest first: the live row (delivered now) leads, the shared ID's
+	// stale history stamp must not resurface as a duplicate.
+	first := rows[0].(map[string]any)
+	if first["id"] != liveID || first["status"] != "delivered" {
+		t.Fatalf("shared id: want the newer memory row, got %v", first)
+	}
+	for _, r := range rows[1:] {
+		if r.(map[string]any)["id"] == liveID {
+			t.Fatalf("shared id duplicated: %v", rows)
+		}
+	}
+	// A history-only row answers the full delivery-store wire shape.
+	histRow := rows[1].(map[string]any)
+	if histRow["event_id"] != "evt-hist-1" || histRow["status"] != "failed" ||
+		histRow["audience_id"] != "alice" || histRow["source"] != "app:demo-app" {
+		t.Fatalf("history row shape: %v", histRow)
+	}
+
+	// Cross-page: the same union walks by offset without gaps or dupes.
+	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?limit=2&offset=2", "", full)
+	if code != 200 {
+		t.Fatalf("page 2: got %d", code)
+	}
+	data = body["data"].(map[string]any)
+	if data["total"].(float64) != 3 {
+		t.Fatalf("page 2 total: want 3, got %v", data["total"])
+	}
+	rows, _ = data["deliveries"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["id"] != "d-hist-2" {
+		t.Fatalf("page 2: want the oldest row alone, got %v", rows)
+	}
+	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?limit=2&offset=9", "", full)
+	if code != 200 {
+		t.Fatalf("past-end page: got %d", code)
+	}
+	if rows, _ = body["data"].(map[string]any)["deliveries"].([]any); len(rows) != 0 {
+		t.Fatalf("past-end page must answer [], got %v", rows)
+	}
+	// A negative offset lands on the first page.
+	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?limit=2&offset=-3", "", full)
+	if code != 200 {
+		t.Fatalf("negative offset: got %d", code)
+	}
+	data = body["data"].(map[string]any)
+	if data["total"].(float64) != 3 {
+		t.Fatalf("negative offset total: want 3, got %v", data["total"])
+	}
+	rows, _ = data["deliveries"].([]any)
+	if len(rows) != 2 || rows[0].(map[string]any)["id"] != liveID {
+		t.Fatalf("negative offset page: want the first two rows, got %v", rows)
+	}
+
+	// Filters land on both halves.
+	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?status=failed", "", full)
+	data = body["data"].(map[string]any)
+	if data["total"].(float64) != 1 {
+		t.Fatalf("status=failed: want the history row, got %v", data["total"])
+	}
+	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?audience=bob", "", full)
+	data = body["data"].(map[string]any)
+	if data["total"].(float64) != 1 {
+		t.Fatalf("audience=bob: want the history row, got %v", data["total"])
+	}
+
+	// The history read failing degrades to the hot window instead of
+	// taking the face down.
+	closed, err := store.Open(filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatalf("open closed store: %v", err)
+	}
+	_ = closed.Close()
+	e2 := dispatchEnv(t, func(c *Config) { c.AppHistory = closed })
+	if code, _ := e2.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, full); code != 200 {
+		t.Fatalf("category register on the closed-store env: got %d", code)
+	}
+	code, body = e2.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+		`{"category":"alerts","audiences":["alice"],"event_id":"evt-live-2"}`, trigger)
+	if code != 200 {
+		t.Fatalf("dispatch on the closed-store env: got %d", code)
+	}
+	for e2.queue.Size() > 0 {
+		task, err := e2.queue.Pop(context.Background())
+		if err != nil || task == nil {
+			break
+		}
+		if err := e2.runtime.Deliver(context.Background(), task); err != nil {
+			t.Fatalf("deliver queued task: %v", err)
+		}
+		_ = e2.queue.Ack(context.Background(), task.ID)
+	}
+	code, body = e2.do(t, "GET", "/api/v1/apps/demo-app/deliveries", "", full)
+	if code != 200 {
+		t.Fatalf("deliveries with a dead history store: got %d", code)
+	}
+	if data = body["data"].(map[string]any); data["total"].(float64) != 1 {
+		t.Fatalf("degraded face: want the hot-window row alone, got %v", data["total"])
+	}
+}
+
+// The merge's own arms: nil rows on either side drop out, a history
+// snapshot newer than the hot window's wins, and equal stamps order by
+// task ID descending.
+func TestMergeAppDeliveriesArms(t *testing.T) {
+	now := time.Now()
+	mem := []*deliverystore.Delivery{
+		nil, // noise the merge must skip
+		{ID: "t-old", Status: "delivering", UpdatedAt: now.Add(-time.Minute)},
+		{ID: "t-tie-b", Status: "delivered", UpdatedAt: now},
+		{ID: "t-tie-a", Status: "failed", UpdatedAt: now},
+	}
+	hist := []*store.AppDelivery{
+		nil,
+		// Newer than the hot window's snapshot of the same task: the
+		// persisted state wins.
+		{ID: "t-old", Status: "dead", UpdatedAt: now},
+		{ID: "t-hist", Status: "delivered", UpdatedAt: now.Add(-time.Hour)},
+	}
+	out := mergeAppDeliveries(mem, hist)
+	if len(out) != 4 {
+		t.Fatalf("merge: want 4 rows (nils dropped, shared id folded), got %d: %v", len(out), out)
+	}
+	// The three now-stamped rows order by id DESC, the hour-old row last.
+	want := []string{"t-tie-b", "t-tie-a", "t-old", "t-hist"}
+	for i, id := range want {
+		if out[i].ID != id {
+			t.Fatalf("order[%d]: want %s, got %s (%v)", i, id, out[i].ID, out)
+		}
+	}
+	if out[2].Status != "dead" {
+		t.Fatalf("newer history snapshot must win: %+v", out[2])
+	}
+	if mergeAppDeliveries(nil, nil) == nil || len(mergeAppDeliveries(nil, nil)) != 0 {
+		t.Fatal("empty union must stay an empty slice, not nil")
 	}
 }

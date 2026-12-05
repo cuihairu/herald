@@ -63,11 +63,13 @@ type Server struct {
 	// registry behind the 受众关系 read (nil keeps it 404).
 	audit     *audit.Store
 	relations *audience.Registry
-	// appEvents is the APP-M3-05 history writer behind the dispatch
-	// face: accepted triggers land in app_events before the dedup gate
-	// runs, so an intercepted dispatch still has its event row. nil
-	// keeps dispatch working with no event history.
-	appEvents *store.DB
+	// appHistory is the app history store (APP-M3-05/M3-03): the
+	// dispatch face writes accepted triggers into app_events through it
+	// (before the dedup gate runs, so an intercepted dispatch still has
+	// its event row), and the §13.4 delivery query merges the persisted
+	// half with the memory hot window through it. nil keeps both faces
+	// working with no history.
+	appHistory *store.DB
 }
 
 // Config is the server configuration
@@ -159,10 +161,11 @@ type Config struct {
 	// dispatch face's three-way channel match. nil keeps dispatch's
 	// relation half open (matching then keys on intensity only).
 	Filter *audience.Filter
-	// AppEvents is the APP-M3-05 history store behind the dispatch face:
-	// accepted triggers land in app_events before the dedup gate runs.
-	// nil keeps dispatch working with no event history.
-	AppEvents *store.DB
+	// AppHistory is the app history store behind the dispatch face
+	// (APP-M3-05 accepted-trigger rows) and the §13.4 delivery query
+	// (APP-M3-03 merged read). nil keeps both faces working with no
+	// history.
+	AppHistory *store.DB
 	// Audit is the §12 审计流水 store: when wired, the app query face
 	// serves the namespace's trail and dispatch folds land in it.
 	Audit *audit.Store
@@ -292,7 +295,7 @@ func NewServer(config *Config) *Server {
 		filter:              config.Filter,
 		audit:               config.Audit,
 		relations:           config.FeedRelations,
-		appEvents:           config.AppEvents,
+		appHistory:          config.AppHistory,
 		notificationSvc:     notificationSvc,
 	}
 	if config.Audit != nil {

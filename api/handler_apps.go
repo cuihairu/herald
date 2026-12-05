@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -565,7 +566,7 @@ func (s *Server) runDispatch(w http.ResponseWriter, r *http.Request, app string,
 	// "event present, deliveries absent" is the interception semantics.
 	// Best effort — a history write failure must not fail the trigger.
 	eventID := body.EventID
-	if s.appEvents != nil {
+	if s.appHistory != nil {
 		if eventID == "" {
 			eventID = uuid.NewString()
 		}
@@ -581,7 +582,7 @@ func (s *Server) runDispatch(w http.ResponseWriter, r *http.Request, app string,
 			Urgency: urgency.String(),
 			Title:   body.Title,
 		}
-		if err := s.appEvents.SaveAppEvent(ev); err != nil {
+		if err := s.appHistory.SaveAppEvent(ev); err != nil {
 			logger.Error("app event persist failed", "app", app, "event", eventID, "error", err)
 		}
 	}
@@ -691,6 +692,45 @@ func (s *Server) handleAppEvents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// mergeAppDeliveries is the APP-M3-03 union: the memory hot window (the
+// live state machine — mid-flight rows only exist here) and the
+// persisted terminal snapshots (what survives a restart) dedupe by task
+// ID with the newer stamp winning, then one stable order across both
+// halves — updated_at descending, task ID descending — so pagination
+// walks the union the same way on every page.
+func mergeAppDeliveries(mem []*deliverystore.Delivery, hist []*store.AppDelivery) []*deliverystore.Delivery {
+	out := make([]*deliverystore.Delivery, 0, len(mem)+len(hist))
+	seen := make(map[string]int, len(mem))
+	for _, d := range mem {
+		if d == nil {
+			continue
+		}
+		seen[d.ID] = len(out)
+		out = append(out, d)
+	}
+	for _, a := range hist {
+		d := a.ToStore()
+		if d == nil {
+			continue
+		}
+		if i, ok := seen[d.ID]; ok {
+			if out[i].UpdatedAt.Before(d.UpdatedAt) {
+				out[i] = d
+			}
+			continue
+		}
+		seen[d.ID] = len(out)
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out
+}
+
 // audienceIDOfTarget maps a source-side target reference onto the
 // audience registry's id vocabulary: ref-shaped targets (user:<id>)
 // keep their prefix but swap the separator — ':' is reserved for the
@@ -733,8 +773,47 @@ func (s *Server) handleAppDeliveries(w http.ResponseWriter, r *http.Request) {
 		AudienceID: query.Get("audience"),
 		Source:     "app:" + r.PathValue("app"),
 	}
-	deliveries := s.handler.runtime.GetDeliveries(offset, limit, filter)
-	total := s.handler.runtime.GetDeliveriesCount(filter)
+
+	// APP-M3-03: with the history store wired the face answers the union
+	// of the memory hot window and the persisted terminal snapshots —
+	// deduped by task ID (newer stamp wins), one stable order across both
+	// halves. Without it the in-memory deployment keeps the pre-M3-03
+	// behavior. A history read failure degrades to the hot window rather
+	// than taking the face down.
+	var deliveries []*deliverystore.Delivery
+	var total int
+	if s.appHistory != nil {
+		hist, err := s.appHistory.ListAppDeliveries(&store.AppDeliveryFilter{
+			Status:     filter.Status,
+			Category:   filter.Category,
+			AudienceID: filter.AudienceID,
+			Source:     filter.Source,
+		})
+		if err != nil {
+			logger.Error("app delivery history read failed", "app", r.PathValue("app"), "error", err)
+		}
+		deliveries = mergeAppDeliveries(s.handler.runtime.GetDeliveries(0, 0, filter), hist)
+		total = len(deliveries)
+	} else {
+		deliveries = s.handler.runtime.GetDeliveries(offset, limit, filter)
+		total = s.handler.runtime.GetDeliveriesCount(filter)
+	}
+	if len(deliveries) > 0 {
+		if offset < 0 {
+			offset = 0
+		}
+		if offset >= len(deliveries) {
+			// An empty page answers [], never null — the wire contract
+			// of the pre-merge face.
+			deliveries = []*deliverystore.Delivery{}
+		} else {
+			end := offset + limit
+			if end > len(deliveries) {
+				end = len(deliveries)
+			}
+			deliveries = deliveries[offset:end]
+		}
+	}
 	s.handler.respondJSON(w, &Response{Code: 0, Message: "ok", Data: map[string]any{
 		"total":      total,
 		"offset":     offset,

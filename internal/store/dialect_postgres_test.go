@@ -445,7 +445,7 @@ func TestPostgresAppEventFaces(t *testing.T) {
 	var batch []*AppDelivery
 	for i, ev := range []string{"pg_evt_1", "pg_evt_1", "pg_evt_2"} {
 		batch = append(batch, &AppDelivery{ID: fmt.Sprintf("pg_del_%d", i), AppID: "her_pg_events",
-			Provider: "webhook", Status: "delivered", EventID: ev,
+			Provider: "webhook", Status: "delivered", EventID: ev, Source: "app:her_pg_events",
 			CreatedAt: stamp.Add(time.Duration(i) * time.Second), UpdatedAt: stamp})
 	}
 	if err := db.SaveAppDeliveries(batch); err != nil {
@@ -457,6 +457,18 @@ func TestPostgresAppEventFaces(t *testing.T) {
 	}
 	if len(linked) != 2 || linked[0].ID != "pg_del_0" || linked[1].ID != "pg_del_1" {
 		t.Fatalf("pg fanout: want [pg_del_0 pg_del_1], got %+v", linked)
+	}
+
+	// APP-M3-03: the merged read's dynamic WHERE + ORDER BY under the
+	// dialect's placeholder rewriting — the source boundary lands, and
+	// the equal updated_at stamps split by id DESC.
+	listed, err := db.ListAppDeliveries(&AppDeliveryFilter{
+		Source: "app:her_pg_events", Status: "delivered"})
+	if err != nil {
+		t.Fatalf("list deliveries: %v", err)
+	}
+	if len(listed) != 3 || listed[0].ID != "pg_del_2" || listed[2].ID != "pg_del_0" {
+		t.Fatalf("pg deliveries order: %+v", listed)
 	}
 }
 
