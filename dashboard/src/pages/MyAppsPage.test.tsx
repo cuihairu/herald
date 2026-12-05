@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+const { navMock } = vi.hoisted(() => ({ navMock: vi.fn() }))
+// MyAppsPage 直渲染不带 Router；统计详情跳转（APP-M4-03）用 mock 捕获。
+vi.mock('react-router-dom', () => ({ useNavigate: () => navMock }))
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
@@ -316,5 +320,13 @@ describe('MyAppsPage', () => {
     expect(await screen.findByText('network down')).toBeInTheDocument()
     expect(within(drawer).getAllByText('活跃').length).toBe(2)
     expect(apiMocks.getMyApp).toHaveBeenCalledTimes(1)
+  })
+
+  it('navigates to the stats detail page from the row action', async () => {
+    render(<MyAppsPage />)
+    const buttons = await screen.findAllByRole('button', { name: '统计' })
+    expect(buttons).toHaveLength(apps.length)
+    await user.click(buttons[0])
+    expect(navMock).toHaveBeenCalledWith('/my-apps/her_aaaa1111aaaa1111')
   })
 })

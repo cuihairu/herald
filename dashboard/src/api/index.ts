@@ -85,4 +85,9 @@ export const heraldApi = {
   rotateMyAppSecret: (id: string) => api.post(`/console/apps/${id}/secrets`) as any,
   revokeMyAppSecret: (id: string, sid: string) =>
     api.delete(`/console/apps/${id}/secrets/${sid}`) as any,
+  // 详情页统计与投递记录（owner 隔离脸；APP-M4-03）
+  getMyAppStats: (id: string, window: string) =>
+    api.get(`/console/apps/${id}/stats`, { params: { window } }) as any,
+  getMyAppDeliveries: (id: string, params?: any) =>
+    api.get(`/console/apps/${id}/deliveries`, { params }) as any,
 }

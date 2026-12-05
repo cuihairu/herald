@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   Table, Button, Typography, Modal, Form, Input, Space, Popconfirm,
   message, Tag, Alert, Drawer, Descriptions,
@@ -11,6 +12,7 @@ import { errMsg, copyText } from './ApiKeysPage'
 // 所属 app id 两个非空即展示的字段，关闭即清空，历史凭证永远只有 store
 // 返回的掩码摘要。
 export default function MyAppsPage() {
+  const navigate = useNavigate()
   const [apps, setApps] = useState<any[]>([])
   // 列表统计的窗口说明（APP-M4-02）：时间范围由后端下发，前端只渲染。
   const [statsMeta, setStatsMeta] = useState<any>(null)
@@ -156,7 +158,11 @@ export default function MyAppsPage() {
     {
       title: '操作', key: 'actions',
       render: (_: any, row: any) => (
-        <Button size="small" type="link" onClick={() => openDetail(row.app_id)}>详情</Button>
+        <>
+          <Button size="small" type="link" onClick={() => openDetail(row.app_id)}>详情</Button>
+          {/* 统计详情（APP-M4-03）：趋势与失败排行在独立详情页 */}
+          <Button size="small" type="link" onClick={() => navigate(`/my-apps/${row.app_id}`)}>统计</Button>
+        </>
       ),
     },
   ]

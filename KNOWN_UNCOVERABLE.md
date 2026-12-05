@@ -28,11 +28,11 @@
 
 ## api/handler_console.go
 
-- `github.com/cuihairu/herald/api/handler_console.go:334` — `HandleConsoleAppSecrets` 里 `RotateAppSecret` 之后 `ErrNotFound` 转 404 的守卫。到达条件：`consoleAppForCaller` 刚以同一 appID 装载命中，紧接着的 mint 事务内 `SELECT 1 FROM apps` 却查无此行——即一次并发删除恰好落在同一请求的装载与 mint 之间（pg 部署的 APP-M1-08 并发窗口）。单线程 handler 内两次读无让渡点，确定性构造不可行；窗口语义由真实并发验收（`TestConsoleConcurrentRotationKeepsTwoActiveKeys`）覆盖。行号 2026-12-05 随 CI 100% 覆盖门批次照 go1.26.6 profile 登记（239.40,242.4）；2026-12-06 随 APP-M4-02 批次（consoleListApps 统计窗口段前置插入）整体下移，照 go1.26.6 profile 重抄至 :334（334.40,337.4）。
+- `github.com/cuihairu/herald/api/handler_console.go:423` — `HandleConsoleAppSecrets` 里 `RotateAppSecret` 之后 `ErrNotFound` 转 404 的守卫。到达条件：`consoleAppForCaller` 刚以同一 appID 装载命中，紧接着的 mint 事务内 `SELECT 1 FROM apps` 却查无此行——即一次并发删除恰好落在同一请求的装载与 mint 之间（pg 部署的 APP-M1-08 并发窗口）。单线程 handler 内两次读无让渡点，确定性构造不可行；窗口语义由真实并发验收（`TestConsoleConcurrentRotationKeepsTwoActiveKeys`）覆盖。行号 2026-12-05 随 CI 100% 覆盖门批次照 go1.26.6 profile 登记（239.40,242.4）；2026-12-06 随 APP-M4-02 批次（consoleListApps 统计窗口段前置插入）整体下移，照 go1.26.6 profile 重抄至 :334（334.40,337.4）；同日随 APP-M4-03 批次（HandleConsoleAppStats 统计脸前置插入 +89 行）整体下移，重抄至 :423（423.40,426.4）。
 
-- `github.com/cuihairu/herald/api/handler_console.go:398` — `HandleConsoleAppStatus` 里 `DisableApp`/`EnableApp` 之后 `ErrNotFound` 转 404 的守卫。同型：前置装载刚命中同一 appID，紧随的 `UPDATE apps` 却 0 行命中——请求中并发删除的调度窗口；行在时 sqlite 的 `changes()` 不为 0，单线程下确定性不可构造。存储故障（锁/连接）走的是同函数紧邻的 500 臂，已由 `TestConsoleWriteContentionSurfacesAs500` 实测。行号 2026-12-05 登记（303.40,306.4）；2026-12-06 随 APP-M4-02 批次（统计窗口段前置插入）整体下移，照 go1.26.6 profile 重抄至 :398（398.40,401.4）。
+- `github.com/cuihairu/herald/api/handler_console.go:487` — `HandleConsoleAppStatus` 里 `DisableApp`/`EnableApp` 之后 `ErrNotFound` 转 404 的守卫。同型：前置装载刚命中同一 appID，紧随的 `UPDATE apps` 却 0 行命中——请求中并发删除的调度窗口；行在时 sqlite 的 `changes()` 不为 0，单线程下确定性不可构造。存储故障（锁/连接）走的是同函数紧邻的 500 臂，已由 `TestConsoleWriteContentionSurfacesAs500` 实测。行号 2026-12-05 登记（303.40,306.4）；2026-12-06 随 APP-M4-02 批次（统计窗口段前置插入）整体下移，照 go1.26.6 profile 重抄至 :398（398.40,401.4）；同日随 APP-M4-03 批次（HandleConsoleAppStats 统计脸前置插入 +89 行）整体下移，重抄至 :487（487.40,490.4）。
 
-- `github.com/cuihairu/herald/api/handler_console.go:409` — 状态翻转提交后 `AppByAppID` 重读转 500 的守卫。到达条件：写入与重读之间同一行变得不可读——跨进程的并发损坏/删除（调度窗口），或存储整体失效（那会先让前置装载与写入失败，走不到这里）。行级损坏会在前置装载处先失败（同一查询同一行，确定性同结果），故本分支需两次访问之间状态变化，确定性构造不可行。行号 2026-12-05 登记（314.16,317.3）；2026-12-06 随 APP-M4-02 批次（统计窗口段前置插入）整体下移，照 go1.26.6 profile 重抄至 :409（409.16,412.3）。
+- `github.com/cuihairu/herald/api/handler_console.go:498` — 状态翻转提交后 `AppByAppID` 重读转 500 的守卫。到达条件：写入与重读之间同一行变得不可读——跨进程的并发损坏/删除（调度窗口），或存储整体失效（那会先让前置装载与写入失败，走不到这里）。行级损坏会在前置装载处先失败（同一查询同一行，确定性同结果），故本分支需两次访问之间状态变化，确定性构造不可行。行号 2026-12-05 登记（314.16,317.3）；2026-12-06 随 APP-M4-02 批次（统计窗口段前置插入）整体下移，照 go1.26.6 profile 重抄至 :409（409.16,412.3）；同日随 APP-M4-03 批次（HandleConsoleAppStats 统计脸前置插入 +89 行）整体下移，重抄至 :498（498.16,501.3）。
 
 ## cmd/heraldd/main.go
 

@@ -254,5 +254,14 @@ describe('api', () => {
     await heraldApi.revokeMyAppSecret('her_x', 'sec_y')
     expect(seen!.url).toBe('/console/apps/her_x/secrets/sec_y')
     expect(seen!.method).toBe('delete')
+
+    // 详情页统计与投递记录（APP-M4-03）。
+    await heraldApi.getMyAppStats('her_x', '7d')
+    expect(seen!.url).toBe('/console/apps/her_x/stats')
+    expect(seen!.params).toEqual({ window: '7d' })
+
+    await heraldApi.getMyAppDeliveries('her_x', { status: 'failed', offset: 50 })
+    expect(seen!.url).toBe('/console/apps/her_x/deliveries')
+    expect(seen!.params).toEqual({ status: 'failed', offset: 50 })
   })
 })

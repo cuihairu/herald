@@ -347,6 +347,9 @@ func NewServer(config *Config) *Server {
 	// dashboard identity gate as the rest of the console. Unqualified
 	// method (like the app face) so the handler answers 405 itself.
 	mux.HandleFunc("/api/v1/console/apps/{id}/deliveries", s.withAuth(s.handleConsoleAppDeliveries))
+	// APP-M4-03: the owner-scoped stats face behind the detail page's
+	// 24h/7d aggregation. Unqualified method, same 405 rationale.
+	mux.HandleFunc("/api/v1/console/apps/{id}/stats", s.withAuth(s.handler.HandleConsoleAppStats))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/secrets", s.withAuth(s.handler.HandleConsoleAppSecrets))
 	mux.HandleFunc("DELETE /api/v1/console/apps/{id}/secrets/{sid}", s.withAuth(s.handler.HandleConsoleAppSecretByID))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/disable", s.withAuth(s.handler.HandleConsoleAppStatus))

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -357,5 +358,255 @@ func TestPostgresAppDeliveryStats(t *testing.T) {
 		if b.TS != s.TS || b.Total != s.Total || b.Success != s.Success || b.Failed != s.Failed {
 			t.Fatalf("bucket %d: pg %+v vs sqlite %+v", i, b, s)
 		}
+	}
+}
+
+// APP-M4-03: the per-channel stacked series over the same seed — every
+// provider's arrays cover every bucket (zero-filled), providers absent
+// from the window stay absent, and the failure side counts failed+dead.
+func TestAppDeliveryProviderSeries(t *testing.T) {
+	db := newEventsDB(t)
+	anchor := time.Unix(1764900000, 0)
+	seedStats(t, db, "", anchor)
+
+	since := anchor
+	got, err := db.AppDeliveryProviderSeries(&AppDeliveryStatsQuery{
+		AppID: "demo", Since: since, Until: since.Add(72 * time.Hour), Bucket: 24 * time.Hour})
+	if err != nil {
+		t.Fatalf("series: %v", err)
+	}
+	if len(got.TS) != 3 || got.TS[0] != since.Unix() ||
+		got.TS[2] != since.Add(48*time.Hour).Unix() {
+		t.Fatalf("timeline: %v", got.TS)
+	}
+	// webhook: day0 = the delivered pair (a,b), day1 = the dead row
+	// (counts on the failure side too), day2 = one delivered.
+	wt, wf := got.Total["webhook"], got.Failed["webhook"]
+	if wt == nil || wf == nil {
+		t.Fatalf("webhook missing from series: %+v", got)
+	}
+	if wt[0] != 2 || wt[1] != 1 || wt[2] != 1 {
+		t.Fatalf("webhook totals: %v", wt)
+	}
+	if wf[0] != 0 || wf[1] != 1 || wf[2] != 0 {
+		t.Fatalf("webhook failures: %v", wf)
+	}
+	// email: day0 = one failed, day1 = one delivered, day2 zero-filled.
+	et, ef := got.Total["email"], got.Failed["email"]
+	if et == nil || ef == nil {
+		t.Fatalf("email missing from series: %+v", got)
+	}
+	if et[0] != 1 || et[1] != 1 || et[2] != 0 {
+		t.Fatalf("email totals: %v", et)
+	}
+	if ef[0] != 1 || ef[1] != 0 || ef[2] != 0 {
+		t.Fatalf("email failures: %v", ef)
+	}
+	if len(got.Total) != 2 || len(got.Failed) != 2 {
+		t.Fatalf("unexpected providers: %+v", got)
+	}
+
+	// Hour buckets over day 0: webhook hour 1 = 2, email hour 3 = 1,
+	// hours 0 and 2 zero-filled for both channels.
+	got, err = db.AppDeliveryProviderSeries(&AppDeliveryStatsQuery{
+		AppID: "demo", Since: since, Until: since.Add(4 * time.Hour), Bucket: time.Hour})
+	if err != nil {
+		t.Fatalf("hourly series: %v", err)
+	}
+	if len(got.TS) != 4 {
+		t.Fatalf("hour timeline: %v", got.TS)
+	}
+	wt, et = got.Total["webhook"], got.Total["email"]
+	if wt[0] != 0 || wt[1] != 2 || wt[2] != 0 || wt[3] != 0 {
+		t.Fatalf("hourly webhook: %v", wt)
+	}
+	if et[0] != 0 || et[1] != 0 || et[2] != 0 || et[3] != 1 {
+		t.Fatalf("hourly email: %v", et)
+	}
+
+	// A sibling app answers an empty channel map over the same timeline.
+	got, err = db.AppDeliveryProviderSeries(&AppDeliveryStatsQuery{
+		AppID: "other", Since: since, Until: until72(since), Bucket: 24 * time.Hour})
+	if err != nil {
+		t.Fatalf("sibling series: %v", err)
+	}
+	if len(got.Total) != 0 || len(got.Failed) != 0 || len(got.TS) != 3 {
+		t.Fatalf("sibling leak: %+v", got)
+	}
+}
+
+func until72(since time.Time) time.Time { return since.Add(72 * time.Hour) }
+
+func TestAppDeliveryProviderSeriesFaultArms(t *testing.T) {
+	boom := errors.New("storage offline")
+	win := func() *AppDeliveryStatsQuery {
+		return &AppDeliveryStatsQuery{
+			AppID: "demo", Since: time.Unix(1764900000, 0),
+			Until: time.Unix(1764903600, 0), Bucket: time.Hour}
+	}
+	// The stacked query's storage failure.
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom))
+	if _, err := db.AppDeliveryProviderSeries(win()); !errors.Is(err, boom) {
+		t.Fatalf("series fault: %v", err)
+	}
+	// A row that cannot scan surfaces as an error.
+	db, _ = scriptDB(t, DialectSQLite,
+		stepRows([]driver.Value{int64(0), "webhook", "not-a-count", int64(0)}))
+	if _, err := db.AppDeliveryProviderSeries(win()); err == nil {
+		t.Fatal("undecodable series row must surface")
+	}
+	// An iteration fault behind a clean first row.
+	db, _ = scriptDB(t, DialectSQLite,
+		stepRowsNextErr([]driver.Value{int64(0), "webhook", int64(1), int64(0)},
+			errors.New("iterating offline")))
+	if _, err := db.AppDeliveryProviderSeries(win()); err == nil {
+		t.Fatal("series iteration fault must surface")
+	}
+	if _, err := db.AppDeliveryProviderSeries(&AppDeliveryStatsQuery{Bucket: 0}); err == nil {
+		t.Fatal("non-positive bucket must refuse")
+	}
+}
+
+// APP-M4-03: the failure ranking — failed+dead only (delivered rows
+// never rank), highest count first, provider name ascending on ties,
+// limit clamps, and an empty window answers an empty (non-nil) ranking.
+func TestAppDeliveryFailureTop(t *testing.T) {
+	db := newEventsDB(t)
+	anchor := time.Unix(1764900000, 0)
+	seedStats(t, db, "", anchor)
+
+	since := anchor
+	q := &AppDeliveryStatsQuery{AppID: "demo", Since: since, Until: until72(since), Bucket: 24 * time.Hour}
+	got, err := db.AppDeliveryFailureTop(q, 5)
+	if err != nil {
+		t.Fatalf("failure top: %v", err)
+	}
+	// Seed failures tie at one each (webhook dead, email failed) — the
+	// name ascending breaks the tie.
+	if len(got) != 2 || got[0].Provider != "email" || got[0].Count != 1 ||
+		got[1].Provider != "webhook" || got[1].Count != 1 {
+		t.Fatalf("tie order: %+v", got)
+	}
+
+	// A second webhook failure puts webhook on top; the four delivered
+	// webhook rows still do not rank.
+	if err := db.SaveAppDeliveries([]*AppDelivery{
+		{ID: "g", AppID: "demo", Provider: "webhook", Status: "failed",
+			Source: "app:demo", CreatedAt: since.Add(time.Hour), UpdatedAt: since.Add(2 * time.Hour)},
+	}); err != nil {
+		t.Fatalf("seed second failure: %v", err)
+	}
+	got, err = db.AppDeliveryFailureTop(q, 5)
+	if err != nil {
+		t.Fatalf("failure top after seed: %v", err)
+	}
+	if len(got) != 2 || got[0].Provider != "webhook" || got[0].Count != 2 ||
+		got[1].Provider != "email" || got[1].Count != 1 {
+		t.Fatalf("ranking: %+v", got)
+	}
+
+	// The limit clamps the ranking.
+	got, err = db.AppDeliveryFailureTop(q, 1)
+	if err != nil {
+		t.Fatalf("clamped failure top: %v", err)
+	}
+	if len(got) != 1 || got[0].Provider != "webhook" {
+		t.Fatalf("clamp: %+v", got)
+	}
+
+	// An empty window and a sibling app both answer empty, non-nil.
+	empty := &AppDeliveryStatsQuery{AppID: "demo", Since: since, Until: since, Bucket: time.Hour}
+	got, err = db.AppDeliveryFailureTop(empty, 5)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty window: %+v (err %v)", got, err)
+	}
+	got, err = db.AppDeliveryFailureTop(&AppDeliveryStatsQuery{
+		AppID: "other", Since: since, Until: until72(since), Bucket: 24 * time.Hour}, 5)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("sibling app: %+v (err %v)", got, err)
+	}
+}
+
+func TestAppDeliveryFailureTopFaultArms(t *testing.T) {
+	boom := errors.New("storage offline")
+	win := func() *AppDeliveryStatsQuery {
+		return &AppDeliveryStatsQuery{
+			AppID: "demo", Since: time.Unix(1764900000, 0),
+			Until: time.Unix(1764903600, 0), Bucket: time.Hour}
+	}
+	// The ranking query's storage failure.
+	db, _ := scriptDB(t, DialectSQLite, stepFail(boom))
+	if _, err := db.AppDeliveryFailureTop(win(), 5); !errors.Is(err, boom) {
+		t.Fatalf("top fault: %v", err)
+	}
+	// A row that cannot scan surfaces as an error.
+	db, _ = scriptDB(t, DialectSQLite, stepRows([]driver.Value{"webhook", "not-a-count"}))
+	if _, err := db.AppDeliveryFailureTop(win(), 5); err == nil {
+		t.Fatal("undecodable ranking row must surface")
+	}
+	// An iteration fault behind a clean first row.
+	db, _ = scriptDB(t, DialectSQLite,
+		stepRowsNextErr([]driver.Value{"webhook", int64(1)}, errors.New("iterating offline")))
+	if _, err := db.AppDeliveryFailureTop(win(), 5); err == nil {
+		t.Fatal("ranking iteration fault must surface")
+	}
+	// Both bounds refuse zero.
+	if _, err := db.AppDeliveryFailureTop(&AppDeliveryStatsQuery{Bucket: 0}, 5); err == nil {
+		t.Fatal("non-positive bucket must refuse")
+	}
+	if _, err := db.AppDeliveryFailureTop(win(), 0); err == nil {
+		t.Fatal("non-positive limit must refuse")
+	}
+}
+
+// APP-M4-03: the stacked series and the failure ranking answer the same
+// fixed window identically on both dialects — the alias-carrying GROUP
+// BY, the alias ORDER BY and the parameterized LIMIT all survive the
+// postgres placeholder rewrite.
+func TestPostgresAppDeliverySeriesAndTop(t *testing.T) {
+	dsn := os.Getenv(pgTestDSNEnv)
+	if dsn == "" {
+		dsn = pgTestDSNDefault
+	}
+	if !postgresReachable(t, dsn) {
+		t.Skipf("postgres unreachable at %s (start deploy/postgres-compose.yml to run this leg)", dsn)
+	}
+	pg, err := OpenDialect(DialectPostgres, dsn)
+	if err != nil {
+		t.Fatalf("OpenDialect(postgres): %v", err)
+	}
+	defer func() { _ = pg.Close() }()
+	if _, err := pg.sql.Exec(`TRUNCATE TABLE app_deliveries`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	anchor := time.Unix(1764900000, 0)
+	seedStats(t, pg, "", anchor)
+	seedStats(t, newEventsDB(t), "", anchor)
+
+	sq := &AppDeliveryStatsQuery{AppID: "demo", Since: anchor, Until: until72(anchor), Bucket: 24 * time.Hour}
+	pgSeries, err := pg.AppDeliveryProviderSeries(sq)
+	if err != nil {
+		t.Fatalf("pg series: %v", err)
+	}
+	pgTop, err := pg.AppDeliveryFailureTop(sq, 5)
+	if err != nil {
+		t.Fatalf("pg failure top: %v", err)
+	}
+	sqlDB := newEventsDB(t)
+	seedStats(t, sqlDB, "", anchor)
+	sqlSeries, err := sqlDB.AppDeliveryProviderSeries(sq)
+	if err != nil {
+		t.Fatalf("sqlite series: %v", err)
+	}
+	sqlTop, err := sqlDB.AppDeliveryFailureTop(sq, 5)
+	if err != nil {
+		t.Fatalf("sqlite failure top: %v", err)
+	}
+	if !reflect.DeepEqual(pgSeries, sqlSeries) {
+		t.Fatalf("series mismatch:\npg:  %+v\nsql: %+v", pgSeries, sqlSeries)
+	}
+	if !reflect.DeepEqual(pgTop, sqlTop) {
+		t.Fatalf("failure top mismatch:\npg:  %+v\nsql: %+v", pgTop, sqlTop)
 	}
 }

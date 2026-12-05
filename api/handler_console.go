@@ -224,6 +224,95 @@ func (h *Handler) SetStatsLocation(loc *time.Location) {
 	h.statsLoc = loc
 }
 
+// consoleFailureTopN is the detail page's 失败 TOP depth (APP-M4-03).
+const consoleFailureTopN = 5
+
+// consoleAppStatsFace is the detail-page aggregation answer (APP-M4-03):
+// the §4.1 aggregation over the chosen window and — for 24h only, per
+// the M3-00 拍板 that the 7d view is trend-only — the preceding window's
+// aggregation, plus the per-channel stacked series and the failure
+// ranking. The window bounds ride the response in RFC3339 UTC so the UI
+// renders the server's own range instead of recomputing it.
+type consoleAppStatsFace struct {
+	AppID      string                   `json:"app_id"`
+	Window     string                   `json:"window"`
+	Since      string                   `json:"since"`
+	Until      string                   `json:"until"`
+	Bucket     string                   `json:"bucket"`
+	Current    *store.AppDeliveryStats  `json:"current"`
+	Previous   *store.AppDeliveryStats  `json:"previous"`
+	PrevSince  string                   `json:"prev_since,omitempty"`
+	PrevUntil  string                   `json:"prev_until,omitempty"`
+	Trend      *store.AppProviderSeries `json:"trend"`
+	FailureTop []store.AppFailureCount  `json:"failure_top"`
+}
+
+// HandleConsoleAppStats is the §4.1 console stats face (APP-M4-03): one
+// owner's app behind the M2-03 gate answering the detail page's 24h/7d
+// aggregation. Registered without a method qualifier so this handler
+// owns its 405 — a mux-qualified route would answer it itself and the
+// branch below would never run (the APP-M3-04 lesson). An absent window
+// parameter defaults to 24h; an unknown one is a 400. Any aggregation
+// failure takes the whole face down with one 500 — a half-answered
+// detail page would misstate the numbers it does show.
+func (h *Handler) HandleConsoleAppStats(w http.ResponseWriter, r *http.Request) {
+	if h.consoleDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "console app store is not configured")
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	appID := r.PathValue("id")
+	if _, ok := h.consoleAppForCaller(w, r, appID); !ok {
+		return
+	}
+	winParam := r.URL.Query().Get("window")
+	if winParam == "" {
+		winParam = "24h"
+	}
+	window, bucket, known := consoleStatsWindowShape(winParam)
+	if !known {
+		h.respondError(w, http.StatusBadRequest, "invalid window: use 24h or 7d")
+		return
+	}
+	since, until := store.AlignStatsWindow(time.Now(), window, bucket, h.statsLoc)
+	q := &store.AppDeliveryStatsQuery{AppID: appID, Since: since, Until: until, Bucket: bucket}
+	cur, curErr := h.consoleDB.AppDeliveryStats(q)
+	var prev *store.AppDeliveryStats
+	var prevErr error
+	if window == 24*time.Hour {
+		prev, prevErr = h.consoleDB.AppDeliveryStats(&store.AppDeliveryStatsQuery{
+			AppID: appID, Since: since.Add(-window), Until: since, Bucket: bucket})
+	}
+	trend, trendErr := h.consoleDB.AppDeliveryProviderSeries(q)
+	top, topErr := h.consoleDB.AppDeliveryFailureTop(q, consoleFailureTopN)
+	if curErr != nil || prevErr != nil || trendErr != nil || topErr != nil {
+		logger.Error("console app stats failed", "app", appID,
+			"error", errors.Join(curErr, prevErr, trendErr, topErr))
+		h.respondError(w, http.StatusInternalServerError, "failed to build app stats")
+		return
+	}
+	bucketName := "hour"
+	if bucket >= 24*time.Hour {
+		bucketName = "day"
+	}
+	face := &consoleAppStatsFace{
+		AppID:  appID,
+		Window: winParam,
+		Since:  since.UTC().Format(time.RFC3339),
+		Until:  until.UTC().Format(time.RFC3339),
+		Bucket: bucketName, Current: cur, Previous: prev,
+		Trend: trend, FailureTop: top,
+	}
+	if prev != nil {
+		face.PrevSince = since.Add(-window).UTC().Format(time.RFC3339)
+		face.PrevUntil = since.UTC().Format(time.RFC3339)
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok", Data: face})
+}
+
 func (h *Handler) consoleCreateApp(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DisplayName   string `json:"display_name"`

@@ -23,6 +23,7 @@ const AudiencesPage = lazy(() => import('./pages/AudiencesPage'))
 const TemplatesPage = lazy(() => import('./pages/TemplatesPage'))
 const AppsPage = lazy(() => import('./pages/AppsPage'))
 const MyAppsPage = lazy(() => import('./pages/MyAppsPage'))
+const AppDetailPage = lazy(() => import('./pages/AppDetailPage'))
 const RssPage = lazy(() => import('./pages/RssPage'))
 const ApiKeysPage = lazy(() => import('./pages/ApiKeysPage'))
 const SettingsPage = lazy(() => import('./pages/SettingsPage'))
@@ -68,6 +69,7 @@ export default function App() {
           <Route path="templates" element={<TemplatesPage />} />
           <Route path="apps" element={<AppsPage />} />
           <Route path="my-apps" element={<MyAppsPage />} />
+          <Route path="my-apps/:appId" element={<AppDetailPage />} />
           <Route path="rss" element={<RssPage />} />
           <Route path="keys" element={<ApiKeysPage />} />
           <Route path="settings" element={<SettingsPage />} />

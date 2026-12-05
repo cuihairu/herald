@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cuihairu/herald/core/auth"
 	"github.com/cuihairu/herald/internal/store"
 )
 
@@ -50,6 +52,8 @@ func consoleRequest(t *testing.T, h *Handler, method, path, body string) *httpte
 		h.HandleConsoleAppSecrets(w, req)
 	case strings.Contains(path, "/secrets/"):
 		h.HandleConsoleAppSecretByID(w, req)
+	case strings.Contains(path, "/stats"):
+		h.HandleConsoleAppStats(w, req)
 	default:
 		h.HandleConsoleAppByID(w, req)
 	}
@@ -62,6 +66,7 @@ func TestHandleConsoleWithoutStoreIs503(t *testing.T) {
 		{"GET", "/api/v1/console/apps"},
 		{"POST", "/api/v1/console/apps"},
 		{"GET", "/api/v1/console/apps/her_x"},
+		{"GET", "/api/v1/console/apps/her_x/stats"},
 		{"POST", "/api/v1/console/apps/her_x/secrets"},
 		{"DELETE", "/api/v1/console/apps/her_x/secrets/sec_x"},
 		{"POST", "/api/v1/console/apps/her_x/disable"},
@@ -256,5 +261,156 @@ func TestConsoleDisableEnableAndDetail(t *testing.T) {
 	// Detail and list on an unknown id: 404.
 	if w = consoleRequest(t, h, "GET", "/api/v1/console/apps/her_missing000000", ""); w.Code != http.StatusNotFound {
 		t.Fatalf("unknown detail: expected 404, got %d", w.Code)
+	}
+}
+
+// APP-M4-03: the detail-page stats face. The 24h view carries the
+// preceding-window comparison (M3-00 拍板: the 7d view is trend-only),
+// the stacked per-channel trend and the failure ranking share the
+// window, and everything sits behind the M2-03 owner gate.
+func TestConsoleAppStatsFace(t *testing.T) {
+	h, db := newConsoleHandler(t)
+	seedConsoleAdmin(t, db, "admin")
+	appID := consoleCreateApp(t, h, "Trendy")
+
+	// Current-window rows (hour-aligned, ~2h back): one delivered and a
+	// failed+dead pair on webhook, one failed and one in-flight on email —
+	// the failed and dead rows rank, delivered and in-flight do not.
+	anchor := time.Now().Add(-2 * time.Hour).Truncate(time.Hour)
+	mk := func(id, status, prov string, at time.Time) *store.AppDelivery {
+		return &store.AppDelivery{ID: id, AppID: appID, Provider: prov, Status: status,
+			Source: "app:" + appID, CreatedAt: at, UpdatedAt: at}
+	}
+	batch := []*store.AppDelivery{
+		mk("t-cur-w1", "delivered", "webhook", anchor),
+		mk("t-cur-w2", "failed", "webhook", anchor.Add(time.Minute)),
+		mk("t-cur-e1", "failed", "email", anchor.Add(2*time.Minute)),
+		mk("t-cur-w3", "dead", "webhook", anchor.Add(3*time.Minute)),
+		mk("t-cur-e2", "delivering", "email", anchor.Add(4*time.Minute)),
+		// Preceding-window rows (~25h back): the 24h view's comparison base.
+		mk("t-prev-e1", "delivered", "email", anchor.Add(-23*time.Hour)),
+		mk("t-prev-e2", "failed", "email", anchor.Add(-23*time.Hour).Add(time.Minute)),
+		mk("t-prev-w1", "failed", "webhook", anchor.Add(-23*time.Hour).Add(2*time.Minute)),
+	}
+	if err := db.SaveAppDeliveries(batch); err != nil {
+		t.Fatalf("seed stats rows: %v", err)
+	}
+	emptyID := consoleCreateApp(t, h, "Blank")
+
+	statsPath := "/api/v1/console/apps/" + appID + "/stats"
+	w := consoleRequest(t, h, http.MethodGet, statsPath+"?window=24h", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("stats face: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	face := dataOf(t, decodeOf(t, w))
+	t.Logf("DEBUG body: %s", w.Body.String())
+	if face["window"] != "24h" || face["bucket"] != "hour" {
+		t.Fatalf("window/bucket: %v %v", face["window"], face["bucket"])
+	}
+	if _, err := time.Parse(time.RFC3339, face["since"].(string)); err != nil {
+		t.Fatalf("since not RFC3339: %v", face["since"])
+	}
+	cur := face["current"].(map[string]any)
+	if cur["total"].(float64) != 5 {
+		t.Fatalf("current total: %v", cur["total"])
+	}
+	if cur["success_rate"].(float64) != 0.25 { // 1 delivered of 4 terminal
+		t.Fatalf("current rate: %v", cur["success_rate"])
+	}
+	prev, ok := face["previous"].(map[string]any)
+	if !ok || prev["total"].(float64) != 3 {
+		t.Fatalf("previous window: %v", face["previous"])
+	}
+	if _, err := time.Parse(time.RFC3339, face["prev_since"].(string)); err != nil {
+		t.Fatalf("prev_since not RFC3339: %v", face["prev_since"])
+	}
+	if _, err := time.Parse(time.RFC3339, face["prev_until"].(string)); err != nil {
+		t.Fatalf("prev_until not RFC3339: %v", face["prev_until"])
+	}
+
+	// The stacked trend: every channel's arrays span all 24 hour buckets;
+	// webhook carried 3 rows (failed+dead among them), email 2 (one failed).
+	trend := face["trend"].(map[string]any)
+	tsList, _ := trend["ts"].([]any)
+	if len(tsList) != 24 {
+		t.Fatalf("trend timeline: %d buckets", len(tsList))
+	}
+	sum := func(vals any) float64 {
+		total := 0.0
+		for _, v := range vals.([]any) {
+			total += v.(float64)
+		}
+		return total
+	}
+	totals, _ := trend["total"].(map[string]any)
+	failures, _ := trend["failed"].(map[string]any)
+	if sum(totals["webhook"]) != 3 || sum(failures["webhook"]) != 2 {
+		t.Fatalf("webhook trend: total %v failed %v", totals["webhook"], failures["webhook"])
+	}
+	if sum(totals["email"]) != 2 || sum(failures["email"]) != 1 {
+		t.Fatalf("email trend: total %v failed %v", totals["email"], failures["email"])
+	}
+
+	// The failure ranking: webhook's dead+failed on top, email's failed
+	// second, delivered and in-flight rows absent.
+	top, _ := face["failure_top"].([]any)
+	if len(top) != 2 {
+		t.Fatalf("failure top: %v", face["failure_top"])
+	}
+	first := top[0].(map[string]any)
+	second := top[1].(map[string]any)
+	if first["provider"] != "webhook" || first["count"].(float64) != 2 ||
+		second["provider"] != "email" || second["count"].(float64) != 1 {
+		t.Fatalf("ranking order: %v %v", first, second)
+	}
+
+	// An app with no history: zeros, null rate, empty ranking, full
+	// timeline — the empty state is data, not an error.
+	w = consoleRequest(t, h, http.MethodGet, "/api/v1/console/apps/"+emptyID+"/stats?window=24h", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("empty stats: %d (%s)", w.Code, w.Body.String())
+	}
+	face = dataOf(t, decodeOf(t, w))
+	cur = face["current"].(map[string]any)
+	if cur["total"].(float64) != 0 || cur["success_rate"] != nil {
+		t.Fatalf("empty current: %v", cur)
+	}
+	if top, _ := face["failure_top"].([]any); len(top) != 0 {
+		t.Fatalf("empty ranking: %v", face["failure_top"])
+	}
+
+	// The 7d view is trend-only: day buckets, no comparison window.
+	w = consoleRequest(t, h, http.MethodGet, statsPath+"?window=7d", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("7d face: %d (%s)", w.Code, w.Body.String())
+	}
+	face = dataOf(t, decodeOf(t, w))
+	if face["bucket"] != "day" || face["previous"] != nil {
+		t.Fatalf("7d shape: bucket %v previous %v", face["bucket"], face["previous"])
+	}
+	if _, present := face["prev_since"]; present {
+		t.Fatalf("7d must not carry prev_since: %v", face["prev_since"])
+	}
+	if trend = face["trend"].(map[string]any); len(trend["ts"].([]any)) != 7 {
+		t.Fatalf("7d timeline: %v", trend["ts"])
+	}
+
+	// An absent window parameter defaults to 24h.
+	w = consoleRequest(t, h, http.MethodGet, statsPath, "")
+	if w.Code != http.StatusOK || dataOf(t, decodeOf(t, w))["window"] != "24h" {
+		t.Fatalf("default window: %d (%s)", w.Code, w.Body.String())
+	}
+	// An unknown window is a 400, a POST is a 405, and a regular caller
+	// that owns nothing gets the same 404 an unknown id gets.
+	if w = consoleRequest(t, h, http.MethodGet, statsPath+"?window=48h", ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown window: %d", w.Code)
+	}
+	if w = consoleRequest(t, h, http.MethodPost, statsPath, ""); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST stats: %d", w.Code)
+	}
+	w = consoleRequestAs(t, h, &auth.Identity{UserID: "usr_other", Username: "other", Role: auth.RoleUser},
+		http.MethodGet, statsPath, "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("regular caller: expected 404, got %d (%s)", w.Code, w.Body.String())
 	}
 }

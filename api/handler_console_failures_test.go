@@ -76,6 +76,8 @@ func consoleRequestAs(t *testing.T, h *Handler, id *auth.Identity, method, path,
 		h.HandleConsoleAppSecrets(w, req)
 	case strings.Contains(path, "/secrets/"):
 		h.HandleConsoleAppSecretByID(w, req)
+	case strings.Contains(path, "/stats"):
+		h.HandleConsoleAppStats(w, req)
 	default:
 		h.HandleConsoleAppByID(w, req)
 	}
@@ -527,4 +529,30 @@ func decodeOf(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 		t.Fatalf("decode response %q: %v", w.Body.String(), err)
 	}
 	return out
+}
+
+// APP-M4-03: a stats read that fails storage takes the detail face down
+// with one 500 — a half-answered aggregation (current without the
+// comparison window, or trend without the ranking) would misstate the
+// numbers it does show. The gutted table keeps app_id, so the app loads
+// and the gate passes; the aggregation queries are what break.
+func TestConsoleAppStatsFaceReadFailureIs500(t *testing.T) {
+	h, _, dbPath := openConsoleFixture(t)
+	seedConsoleAdmin(t, h.consoleDB, "admin")
+	appID := consoleCreateApp(t, h, "Doomed")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`DROP TABLE app_deliveries; CREATE TABLE app_deliveries (app_id TEXT)`); err != nil {
+		t.Fatalf("gut history table: %v", err)
+	}
+
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet,
+		"/api/v1/console/apps/"+appID+"/stats?window=24h", "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("stats on a broken history store: expected 500, got %d (%s)", w.Code, w.Body.String())
+	}
 }
