@@ -43,10 +43,12 @@ routes:
       nodes:
         "{{HERALD_UPSTREAM}}": 1
       type: roundrobin
+      # APISIX upstream timeouts are numbers in SECONDS — unit suffixes
+      # ("5s") fail the route schema and drop the route.
       timeout:
-        connect: 5s
-        read: 60s
-        send: 60s
+        connect: 5
+        read: 60
+        send: 60
 
   # RSS pull channel (public feeds plus private token feeds). Private
   # feed URLs embed their token in the path — the /feeds prefix is
@@ -60,7 +62,7 @@ routes:
         "{{HERALD_UPSTREAM}}": 1
       type: roundrobin
       timeout:
-        connect: 5s
-        read: 60s
-        send: 60s
+        connect: 5
+        read: 60
+        send: 60
 #ENDPOINT
