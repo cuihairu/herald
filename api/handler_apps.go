@@ -773,7 +773,13 @@ func (s *Server) handleAppDeliveries(w http.ResponseWriter, r *http.Request) {
 		AudienceID: query.Get("audience"),
 		Source:     "app:" + r.PathValue("app"),
 	}
+	s.respondAppDeliveries(w, r.PathValue("app"), filter, offset, limit)
+}
 
+// respondAppDeliveries is the shared body of both delivery query faces
+// (APP-M3-03/M3-04): the merged read, the pagination slice and the wire
+// shape the app token face and the console owner face answer alike.
+func (s *Server) respondAppDeliveries(w http.ResponseWriter, appID string, filter *deliverystore.Filter, offset, limit int) {
 	// APP-M3-03: with the history store wired the face answers the union
 	// of the memory hot window and the persisted terminal snapshots —
 	// deduped by task ID (newer stamp wins), one stable order across both
@@ -785,12 +791,16 @@ func (s *Server) handleAppDeliveries(w http.ResponseWriter, r *http.Request) {
 	if s.appHistory != nil {
 		hist, err := s.appHistory.ListAppDeliveries(&store.AppDeliveryFilter{
 			Status:     filter.Status,
+			Provider:   filter.Provider,
+			Level:      filter.Level,
 			Category:   filter.Category,
 			AudienceID: filter.AudienceID,
 			Source:     filter.Source,
+			Since:      filter.Since,
+			Until:      filter.Until,
 		})
 		if err != nil {
-			logger.Error("app delivery history read failed", "app", r.PathValue("app"), "error", err)
+			logger.Error("app delivery history read failed", "app", appID, "error", err)
 		}
 		deliveries = mergeAppDeliveries(s.handler.runtime.GetDeliveries(0, 0, filter), hist)
 		total = len(deliveries)
@@ -820,6 +830,53 @@ func (s *Server) handleAppDeliveries(w http.ResponseWriter, r *http.Request) {
 		"limit":      limit,
 		"deliveries": deliveries,
 	}})
+}
+
+// handleConsoleAppDeliveries is the §3.3/§4.1 console delivery face
+// (APP-M3-04): one owner's app delivery history — the same merged wire
+// shape as the app token face, behind the dashboard identity instead of
+// the app token, widened with provider/level and the since/until window.
+// Owner scoping rides the M2-03 gate: a regular caller reading somebody
+// else's app gets the same 404 an unknown id gets.
+func (s *Server) handleConsoleAppDeliveries(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.handler.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	appID := r.PathValue("id")
+	if _, ok := s.handler.consoleAppForCaller(w, r, appID); !ok {
+		return
+	}
+	query := r.URL.Query()
+	offset, _ := strconv.Atoi(query.Get("offset"))
+	limit, _ := strconv.Atoi(query.Get("limit"))
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	// Same namespace boundary as the app face: the console reads the
+	// dispatch-stamped slice of the delivery store for this app id.
+	filter := &deliverystore.Filter{
+		Status:     query.Get("status"),
+		Provider:   query.Get("provider"),
+		Level:      query.Get("level"),
+		Category:   query.Get("category"),
+		AudienceID: query.Get("audience"),
+		Source:     "app:" + appID,
+	}
+	if since := query.Get("since"); since != "" {
+		if t, err := time.Parse(time.RFC3339, since); err == nil {
+			filter.Since = t
+		}
+	}
+	if until := query.Get("until"); until != "" {
+		if t, err := time.Parse(time.RFC3339, until); err == nil {
+			filter.Until = t
+		}
+	}
+	s.respondAppDeliveries(w, appID, filter, offset, limit)
 }
 
 // handleAppAudit is the §13.4 审计流: the namespace's relational trail

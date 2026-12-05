@@ -324,6 +324,10 @@ func NewServer(config *Config) *Server {
 	mux.HandleFunc("GET /api/v1/console/apps", s.withAuth(s.handler.HandleConsoleApps))
 	mux.HandleFunc("POST /api/v1/console/apps", s.withAuth(s.handler.HandleConsoleApps))
 	mux.HandleFunc("GET /api/v1/console/apps/{id}", s.withAuth(s.handler.HandleConsoleAppByID))
+	// APP-M3-04: the owner-scoped delivery history face rides the same
+	// dashboard identity gate as the rest of the console. Unqualified
+	// method (like the app face) so the handler answers 405 itself.
+	mux.HandleFunc("/api/v1/console/apps/{id}/deliveries", s.withAuth(s.handleConsoleAppDeliveries))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/secrets", s.withAuth(s.handler.HandleConsoleAppSecrets))
 	mux.HandleFunc("DELETE /api/v1/console/apps/{id}/secrets/{sid}", s.withAuth(s.handler.HandleConsoleAppSecretByID))
 	mux.HandleFunc("POST /api/v1/console/apps/{id}/disable", s.withAuth(s.handler.HandleConsoleAppStatus))

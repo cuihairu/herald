@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/auth"
@@ -221,4 +223,214 @@ func loginTokenViaEnv(t *testing.T, env *testEnv, username, password string) str
 		t.Fatalf("login %s: no token (%v)", username, out)
 	}
 	return token
+}
+
+// APP-M3-04 acceptance: the console delivery face answers one owner's
+// merged delivery history (the APP-M3-03 union) behind the dashboard
+// identity — provider/level filters and the since/until window land on
+// both halves, the failure reason and retry count ride the rows, and a
+// regular caller reading somebody else's app gets the same 404 an
+// unknown id gets. The app token face keeps answering the same union.
+func TestConsoleAppDeliveriesFace(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "herald.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	a := auth.New(&auth.Config{
+		Enabled:   true,
+		SecretKey: "console-deliveries-secret",
+		AdminUser: map[string]string{"admin": "admin-password"},
+	})
+	a.SetRegistration(auth.RegistrationOpen, db)
+	a.SetPasswordStore(db)
+
+	_, opts := consoleE2EOpts(t)
+	opts = append(opts,
+		func(c *Config) { c.Console = db },
+		func(c *Config) { c.AppHistory = db },
+		func(c *Config) { c.Auth = a },
+	)
+	env := newTestEnv(t, opts...)
+	registerStubEmailProvider(t, env)
+
+	bearer := func(token string) map[string]string {
+		return map[string]string{"Authorization": "Bearer " + token}
+	}
+	admin := loginTokenViaEnv(t, env, "admin", "admin-password")
+	code, out := env.do(t, http.MethodPost, "/api/v1/auth/register",
+		`{"username":"alice","password":"alice-password"}`, nil)
+	if code != http.StatusOK {
+		t.Fatalf("register alice: %d (%v)", code, out)
+	}
+	alice := loginTokenViaEnv(t, env, "alice", "alice-password")
+	code, out = env.do(t, http.MethodPost, "/api/v1/auth/register",
+		`{"username":"bob","password":"bob-password"}`, nil)
+	if code != http.StatusOK {
+		t.Fatalf("register bob: %d (%v)", code, out)
+	}
+	bob := loginTokenViaEnv(t, env, "bob", "bob-password")
+
+	// Alice's app, two live dispatches walked through the real deliver
+	// path so the hot window holds their terminal rows.
+	code, out = env.do(t, http.MethodPost, "/api/v1/console/apps",
+		`{"display_name":"Alice Deliveries"}`, bearer(alice))
+	if code != http.StatusOK {
+		t.Fatalf("alice create: %d (%v)", code, out)
+	}
+	data := dataOf(t, out)
+	appID, _ := data["info"].(map[string]any)["app_id"].(string)
+	secret, _ := data["secret"].(string)
+	if appID == "" || secret == "" {
+		t.Fatalf("create response malformed: %v", data)
+	}
+	code, out = env.do(t, http.MethodPost, "/api/v1/apps/"+appID+"/categories",
+		`{"name":"alerts","default_urgency":"urgent"}`,
+		map[string]string{"Authorization": "Bearer " + secret})
+	if code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("register category: %d (%v)", code, out)
+	}
+	liveIDs := []string{}
+	for i := 0; i < 2; i++ {
+		code, out = env.do(t, http.MethodPost, "/api/v1/apps/"+appID+"/dispatch",
+			`{"category":"alerts","audiences":["alice"],"title":"console-`+string(rune('a'+i))+`"}`,
+			map[string]string{"Authorization": "Bearer " + secret})
+		if code != http.StatusOK {
+			t.Fatalf("dispatch %d: %d (%v)", i, code, out)
+		}
+		for _, id := range dataOf(t, out)["task_ids"].([]any) {
+			liveIDs = append(liveIDs, id.(string))
+		}
+	}
+	for env.queue.Size() > 0 {
+		task, err := env.queue.Pop(context.Background())
+		if err != nil || task == nil {
+			break
+		}
+		if err := env.runtime.Deliver(context.Background(), task); err != nil {
+			t.Fatalf("deliver queued task: %v", err)
+		}
+		_ = env.queue.Ack(context.Background(), task.ID)
+	}
+
+	// The history half: an older snapshot of the first live task (the
+	// restart leftover) plus two rows the hot window never held — one
+	// carrying the failure reason and retry progress.
+	base := time.Now().Add(-5 * time.Hour)
+	hist := []*store.AppDelivery{
+		{ID: liveIDs[0], AppID: appID, Provider: "email", Status: "delivered",
+			AudienceID: "alice", Category: "alerts", Source: "app:" + appID,
+			EventID: "evt-live", CreatedAt: base, UpdatedAt: base},
+		{ID: "d-console-fail", AppID: appID, Provider: "email", Status: "failed",
+			Level: "error", RetryCount: 3, LastError: "smtp 550 mailbox unavailable",
+			AudienceID: "alice", Category: "alerts", Source: "app:" + appID,
+			EventID: "evt-hist-1", CreatedAt: base, UpdatedAt: base},
+		{ID: "d-console-old", AppID: appID, Provider: "email", Status: "delivered",
+			AudienceID: "alice", Category: "alerts", Source: "app:" + appID,
+			EventID: "evt-hist-2", CreatedAt: base.Add(-time.Hour), UpdatedAt: base.Add(-time.Hour)},
+	}
+	if err := db.SaveAppDeliveries(hist); err != nil {
+		t.Fatalf("seed history: %v", err)
+	}
+
+	consoleGet := func(t *testing.T, token, query string) (int, map[string]any) {
+		t.Helper()
+		c, o := env.do(t, http.MethodGet, "/api/v1/console/apps/"+appID+"/deliveries"+query, "", bearer(token))
+		return c, o
+	}
+
+	// The owner sees the merged union: 4 rows, newest first, the shared
+	// id folded onto its newer hot-window snapshot.
+	code, out = consoleGet(t, alice, "")
+	if code != http.StatusOK {
+		t.Fatalf("alice deliveries: %d (%v)", code, out)
+	}
+	data = dataOf(t, out)
+	if data["total"].(float64) != 4 {
+		t.Fatalf("total: want 4, got %v", data["total"])
+	}
+	rows, _ := data["deliveries"].([]any)
+	first := rows[0].(map[string]any)
+	if first["id"] != liveIDs[1] || first["status"] != "delivered" {
+		t.Fatalf("newest row: want the second live task, got %v", first)
+	}
+	var failRow map[string]any
+	sharedSeen := 0
+	for _, r := range rows {
+		m := r.(map[string]any)
+		if m["id"] == liveIDs[0] {
+			sharedSeen++
+		}
+		if m["status"] == "failed" {
+			failRow = m
+		}
+	}
+	if sharedSeen != 1 {
+		t.Fatalf("shared id must appear once, saw %d: %v", sharedSeen, rows)
+	}
+	if failRow == nil || failRow["retry_count"].(float64) != 3 ||
+		failRow["last_error"] != "smtp 550 mailbox unavailable" {
+		t.Fatalf("failure row: want retry_count 3 + last_error, got %v", failRow)
+	}
+
+	// Cross-owner and unknown ids answer the same 404; the admin sees
+	// everything; the app token face keeps the same union.
+	code, _ = consoleGet(t, bob, "")
+	if code != http.StatusNotFound {
+		t.Fatalf("bob reads alice's deliveries: expected 404, got %d", code)
+	}
+	code, _ = env.do(t, http.MethodGet, "/api/v1/console/apps/does-not-exist/deliveries", "", bearer(alice))
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown id: expected 404, got %d", code)
+	}
+	code, out = consoleGet(t, admin, "")
+	if code != http.StatusOK || dataOf(t, out)["total"].(float64) != 4 {
+		t.Fatalf("admin deliveries: %d (%v)", code, out)
+	}
+	code, out = env.do(t, http.MethodGet, "/api/v1/apps/"+appID+"/deliveries", "",
+		map[string]string{"Authorization": "Bearer " + secret})
+	if code != http.StatusOK || dataOf(t, out)["total"].(float64) != 4 {
+		t.Fatalf("app token face: %d (%v)", code, out)
+	}
+
+	// Filters land on both halves: status, provider, and the RFC3339
+	// since/until window.
+	code, out = consoleGet(t, alice, "?status=failed")
+	if code != http.StatusOK || dataOf(t, out)["total"].(float64) != 1 {
+		t.Fatalf("status=failed: %d (%v)", code, out)
+	}
+	code, out = consoleGet(t, alice, "?provider=sms")
+	if code != http.StatusOK || dataOf(t, out)["total"].(float64) != 0 {
+		t.Fatalf("provider=sms: %d (%v)", code, out)
+	}
+	hourAgo := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	code, out = consoleGet(t, alice, "?since="+hourAgo)
+	if code != http.StatusOK || dataOf(t, out)["total"].(float64) != 2 {
+		t.Fatalf("since=1h: want the two hot-window rows, got %d (%v)", code, out)
+	}
+	code, out = consoleGet(t, alice, "?until="+hourAgo)
+	if code != http.StatusOK || dataOf(t, out)["total"].(float64) != 3 {
+		t.Fatalf("until=1h: want the three history rows, got %d (%v)", code, out)
+	}
+
+	// Pagination walks the union the same way the app face does.
+	code, out = consoleGet(t, alice, "?limit=2&offset=3")
+	if code != http.StatusOK {
+		t.Fatalf("page 2: %d", code)
+	}
+	rows, _ = dataOf(t, out)["deliveries"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["id"] != "d-console-old" {
+		t.Fatalf("page 2: want the oldest row alone, got %v", rows)
+	}
+
+	// The face's own contract: GET only, and the limit clamps at 500.
+	code, _ = env.do(t, http.MethodPost, "/api/v1/console/apps/"+appID+"/deliveries", "", bearer(alice))
+	if code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST to the deliveries face: expected 405, got %d", code)
+	}
+	code, out = consoleGet(t, alice, "?limit=999")
+	if code != http.StatusOK || dataOf(t, out)["limit"].(float64) != 500 {
+		t.Fatalf("limit clamp: %d (%v)", code, out)
+	}
 }
