@@ -32,13 +32,9 @@ func Load(reg *apps.Registry, db *store.DB) (LoadResult, error) {
 	}
 	res := LoadResult{}
 	for _, row := range rows {
-		tokens := make([]apps.HashToken, 0, len(row.Secrets))
-		for _, s := range row.Secrets {
-			scopes, err := apps.NewScopes(s.Scopes)
-			if err != nil {
-				return res, err
-			}
-			tokens = append(tokens, apps.HashToken{SecretHash: s.SecretHash, Scopes: scopes})
+		tokens, err := runtimeTokens(row.Secrets)
+		if err != nil {
+			return res, err
 		}
 		if err := reg.AddApp(apps.RuntimeApp{Name: row.AppID, Disabled: row.Disabled}, tokens); err != nil {
 			if errors.Is(err, apps.ErrAppExists) {

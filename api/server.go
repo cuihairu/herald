@@ -30,6 +30,7 @@ import (
 	"github.com/cuihairu/herald/core/template"
 	"github.com/cuihairu/herald/core/websocket"
 	"github.com/cuihairu/herald/core/worker"
+	"github.com/cuihairu/herald/internal/appplatform"
 	"github.com/cuihairu/herald/internal/logger"
 	"github.com/cuihairu/herald/internal/store"
 )
@@ -193,9 +194,6 @@ func NewServer(config *Config) *Server {
 	handler := NewHandler(notificationSvc, config.Runtime, config.TemplateManager)
 	handler.SetQueue(config.Queue)
 	handler.SetWorkerRegistry(config.WorkerRegistry)
-	// APP-M1-08: console mutations fold into the same registry the App
-	// API authenticates against.
-	handler.SetAppRegistry(config.Apps)
 	if config.PublicBaseURL != "" {
 		handler.SetPublicBaseURL(config.PublicBaseURL)
 	}
@@ -223,6 +221,11 @@ func NewServer(config *Config) *Server {
 	}
 	if config.Console != nil {
 		handler.SetConsoleStore(config.Console)
+	}
+	if config.Console != nil && config.Apps != nil {
+		// APP-M1-08: console credential and app-state writes fold into the
+		// running registry, so the app face authenticates them at once.
+		handler.SetAppPlatform(appplatform.NewMirror(config.Apps, config.Console))
 	}
 	// Plain channel names that are not provider instances resolve through
 	// the router's channels block (an explicit provider always wins).

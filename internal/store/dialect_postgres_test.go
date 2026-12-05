@@ -284,9 +284,10 @@ func TestPostgresCreateUser(t *testing.T) {
 
 // TestPostgresConcurrentRotationCeiling (APP-M1-08): N concurrent mints
 // against one app must land at most two active secrets — the READ
-// COMMITTED count race is closed by the per-app advisory lock, and the
-// surviving keys round-trip through the loader (restart consistency:
-// a fresh registry authenticates exactly the rows the store holds).
+// COMMITTED count race is closed by the per-app SELECT ... FOR UPDATE row
+// lock the existence check takes, and the surviving keys round-trip
+// through the loader (restart consistency: a fresh registry authenticates
+// exactly the rows the store holds).
 func TestPostgresConcurrentRotationCeiling(t *testing.T) {
 	dsn := os.Getenv(pgTestDSNEnv)
 	if dsn == "" {

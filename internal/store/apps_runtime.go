@@ -4,7 +4,9 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -89,4 +91,47 @@ func (db *DB) RuntimeApps() ([]*RuntimeAppRow, error) {
 		out = append(out, appsByID[id])
 	}
 	return out, nil
+}
+
+// RuntimeAppByID is the one-app shape of RuntimeApps: the same row view
+// the startup loader folds, read live for the runtime mirror (APP-M1-08).
+// An unknown app is ErrNotFound; a disabled app loads flagged; apps whose
+// secrets are all revoked carry an empty secret list.
+func (db *DB) RuntimeAppByID(appID string) (*RuntimeAppRow, error) {
+	row := &RuntimeAppRow{AppID: appID}
+	var status string
+	err := db.queryRow(`SELECT status FROM apps WHERE app_id = ?`, appID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: runtime app by id: %w", err)
+	}
+	row.Disabled = status != "enabled"
+
+	secretRows, err := db.query(
+		`SELECT secret_hash, scopes FROM app_secrets WHERE app_id = ? AND status = 'active'`, appID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: runtime app by id: secrets: %w", err)
+	}
+	defer func() { _ = secretRows.Close() }()
+	for secretRows.Next() {
+		var (
+			hash      string
+			scopesRaw string
+		)
+		if err := secretRows.Scan(&hash, &scopesRaw); err != nil {
+			return nil, fmt.Errorf("store: runtime app by id: scan secret: %w", err)
+		}
+		var scopes []string
+		if err := json.Unmarshal([]byte(scopesRaw), &scopes); err != nil {
+			return nil, fmt.Errorf("store: runtime app by id: scopes %q: %w", scopesRaw, err)
+		}
+		row.Secrets = append(row.Secrets, RuntimeSecret{SecretHash: hash, Scopes: scopes})
+	}
+	if err := secretRows.Err(); err != nil {
+		return nil, fmt.Errorf("store: runtime app by id: secrets: %w", err)
+	}
+	return row, nil
 }

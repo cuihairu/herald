@@ -80,6 +80,13 @@ func BackendSQL(dialect, dsn, legacyPath string) (Dialect, string, bool) {
 // pgDriver is the postgres driver-name seam (same rationale as sqliteDriver).
 var pgDriver = "pgx"
 
+// pgConnector builds the postgres handle. The seam exists so the
+// APP-M1-08 concurrency test can open the dialect through a slowed
+// driver wrapper and widen the mint transaction's statement window.
+var pgConnector = func(dsn string) (*sql.DB, error) {
+	return sql.Open(pgDriver, dsn)
+}
+
 // postgresDSNNormalize guards against a config dsn missing the pgx driver
 // prefix expectations; pgx/stdlib accepts URLs (postgres://…) and keyword
 // DSNs ("host=… user=…") alike, so this only rejects empty input.
@@ -139,7 +146,7 @@ func openSQLite(path string) (*DB, error) {
 }
 
 func openPostgres(dsn string) (*DB, error) {
-	handle, err := sql.Open(pgDriver, dsn)
+	handle, err := pgConnector(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open postgres: %w", err)
 	}

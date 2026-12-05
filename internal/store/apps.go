@@ -51,15 +51,10 @@ type App struct {
 }
 
 // CreatedApp pairs the app view with the plaintext secret, which the API
-// returns exactly once at creation time. Hash and SecretScopes are the
-// runtime-fold inputs (APP-M1-08): the console handler registers the new
-// namespace and its birth credential in the live registry without
-// re-deriving them. They are not part of the JSON response face.
+// returns exactly once at creation time.
 type CreatedApp struct {
-	Info         App      `json:"info"`
-	Secret       string   `json:"secret"`
-	Hash         string   `json:"-"`
-	SecretScopes []string `json:"-"`
+	Info   App    `json:"info"`
+	Secret string `json:"secret"`
 }
 
 // GenerateAppID mints a public app identifier: "her_" plus 16 crockford
@@ -161,9 +156,7 @@ func (db *DB) CreateAppWithSecret(ownerUserID, displayName string) (*CreatedApp,
 				Status:      "enabled",
 				CreatedAt:   time.Unix(createdAt, 0),
 			},
-			Secret:       plainSecret,
-			Hash:         secretHash,
-			SecretScopes: defaultScopes,
+			Secret: plainSecret,
 		}, nil
 	}
 	return nil, fmt.Errorf("store: create app: no unique appid after %d attempts", appIDAttempts)

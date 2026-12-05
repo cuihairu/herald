@@ -41,10 +41,6 @@ type CreatedAppSecret struct {
 	Summary string   `json:"summary"`
 	Scopes  []string `json:"scopes"`
 	Secret  string   `json:"secret"`
-	// Hash and SecretScopes feed the live registry fold (APP-M1-08);
-	// they stay off the JSON response face.
-	Hash         string   `json:"-"`
-	SecretScopes []string `json:"-"`
 }
 
 // CreateAppSecret mints an additional credential for the app, enforcing
@@ -68,21 +64,20 @@ func (db *DB) CreateAppSecret(appID string) (*CreatedAppSecret, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: mint app secret: begin: %w", err)
 	}
-	// Serialize the ceiling check per app on postgres: two concurrent
-	// mints under READ COMMITTED could both count one active secret and
-	// both insert, since neither sees the sibling's uncommitted row. The
-	// transaction-scoped advisory lock releases at commit/rollback.
-	// sqlite needs nothing here: its pool is one serialized connection.
-	if db.dialect == DialectPostgres {
-		if _, err := db.execTx(tx, `SELECT pg_advisory_xact_lock(hashtext(?))`, appID); err != nil {
-			_ = tx.Rollback()
-			return nil, fmt.Errorf("store: mint app secret: lock: %w", err)
-		}
-	}
 	// The existence check lives here rather than trusting the FK: the
-	// sqlite fallback does not enforce foreign keys.
+	// sqlite fallback does not enforce foreign keys. On postgres the read
+	// takes the apps row lock (APP-M1-08 concurrency acceptance): a second
+	// mint for the same app blocks here until the first commits, then
+	// re-counts and refuses at the ceiling instead of racing past it —
+	// READ COMMITTED gives the count a fresh snapshot, so the two-active
+	// limit holds under concurrent rotations. sqlite needs no help: its
+	// single-connection pool serializes the whole transaction.
+	existsQuery := `SELECT 1 FROM apps WHERE app_id = ?`
+	if db.dialect == DialectPostgres {
+		existsQuery += ` FOR UPDATE`
+	}
 	var one int
-	if err := db.queryRowTx(tx, `SELECT 1 FROM apps WHERE app_id = ?`, appID).Scan(&one); err != nil {
+	if err := db.queryRowTx(tx, existsQuery, appID).Scan(&one); err != nil {
 		_ = tx.Rollback()
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -116,32 +111,11 @@ func (db *DB) CreateAppSecret(appID string) (*CreatedAppSecret, error) {
 		return nil, fmt.Errorf("store: mint app secret: commit: %w", err)
 	}
 	return &CreatedAppSecret{
-		ID:           id,
-		Summary:      summary,
-		Scopes:       []string{"trigger", "query", "config"},
-		Secret:       plain,
-		Hash:         hash,
-		SecretScopes: defaultScopes,
+		ID:      id,
+		Summary: summary,
+		Scopes:  []string{"trigger", "query", "config"},
+		Secret:  plain,
 	}, nil
-}
-
-// AppSecretHash reads the stored sha256 hex hash of one secret row (any
-// status). The console revoke face (APP-M1-08) reads it just before
-// revoking so the running registry can drop the same token by hash — the
-// registry keys credentials by digest, and the masked list face carries
-// no hash.
-func (db *DB) AppSecretHash(appID, secretID string) (string, error) {
-	var hash string
-	err := db.queryRow(
-		`SELECT secret_hash FROM app_secrets WHERE app_id = ? AND id = ?`, appID, secretID,
-	).Scan(&hash)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNotFound
-	}
-	if err != nil {
-		return "", fmt.Errorf("store: app secret hash: %w", err)
-	}
-	return hash, nil
 }
 
 // RotateAppSecret is the rotation-facing name for minting a replacement

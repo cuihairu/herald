@@ -103,30 +103,88 @@ func (r *Registry) RevokeToken(app, secretHash string) {
 	a.tokens = kept
 }
 
+// SyncTokens aligns the namespace's credentials with the store's active
+// set (APP-M1-08): the mirror half of console rotation and revocation.
+// Hashes absent from the list are dropped, new hashes are admitted after
+// the cross-app reuse check. Unknown namespaces refuse — the caller folds
+// the app with AddApp first.
+func (r *Registry) SyncTokens(app string, tokens []HashToken) error {
+	if tokens == nil {
+		tokens = []HashToken{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, ok := r.apps[app]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownApp, app)
+	}
+	already := make(map[string]bool, len(a.tokens))
+	for _, t := range a.tokens {
+		already[t.Secret] = true
+	}
+	for _, t := range tokens {
+		if t.SecretHash == "" {
+			return errors.New("empty token hash")
+		}
+		if already[t.SecretHash] {
+			continue
+		}
+		if err := r.checkTokenFreeLocked(t.SecretHash, app); err != nil {
+			return err
+		}
+	}
+	next := make([]Token, 0, len(tokens))
+	for _, t := range tokens {
+		next = append(next, Token{Secret: t.SecretHash, Scopes: t.Scopes, Hashed: true})
+	}
+	// Everything the app config API put on the namespace (categories,
+	// policies, templates, callback) lives outside the token slice and
+	// survives the swap.
+	a.tokens = next
+	return nil
+}
+
+// StoreBacked reports whether the namespace's credentials are all
+// hash-backed store mints rather than config plaintext seeds. The §2.3
+// collision rule needs it: a store app that lost its name to a config
+// seed must never drive that seed's runtime face.
+func (r *Registry) StoreBacked(app string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	a, ok := r.apps[app]
+	if !ok {
+		return false
+	}
+	for _, t := range a.tokens {
+		if !t.Hashed {
+			return false
+		}
+	}
+	return true
+}
+
 // DisableApp takes a namespace out of the authentication path without
 // forgetting it: Exists and Names keep answering, Authenticate refuses.
 // Re-disabling an already disabled app is a no-op.
 func (r *Registry) DisableApp(app string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a, ok := r.apps[app]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrUnknownApp, app)
-	}
-	a.disabled = true
-	return nil
+	return r.setDisabled(app, true)
 }
 
-// EnableApp returns a disabled namespace to the authentication path.
-// Unknown apps are an error; enabling an active app is a no-op.
+// EnableApp returns a namespace to the authentication path (APP-M1-08:
+// the mirror half of the console enable face). Unknown apps refuse, the
+// same shape as DisableApp.
 func (r *Registry) EnableApp(app string) error {
+	return r.setDisabled(app, false)
+}
+
+func (r *Registry) setDisabled(app string, disabled bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a, ok := r.apps[app]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrUnknownApp, app)
 	}
-	a.disabled = false
+	a.disabled = disabled
 	return nil
 }
 
