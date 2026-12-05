@@ -826,6 +826,32 @@ digest:
 
 An invalid window-open time or timezone, or an unreachable redis, all **refuse to boot** (`cmd/heraldd/main.go` digest wiring) — no running while sick.
 
+## Briefing configuration (brief)
+
+Per-app periodic stat briefings (design §5, APP-M5-01..03): every closed window, one rendered text block per briefing-enabled app — totals, success rate, failure top, suppressed count — pushed to the **app owner's** bound channels. Apps join through the per-app switch (`brief_enabled`, default on; the console toggle at `POST /api/v1/console/apps/{id}/brief`), not through this section. `enabled` off keeps the loop from running at all:
+
+```yaml
+brief:
+  enabled: true
+  schedule: "daily 09:00"       # "daily HH:MM" or "weekly Weekday HH:MM"; a zero value defaults to "daily 09:00"
+  location: Asia/Shanghai       # IANA timezone; a zero value falls back to digest.location
+  interval: 1m                  # tick (how often the next window is checked); a zero value defaults to 1m; negative values refuse to start
+```
+
+| Field | Type | Default | Notes |
+|------|------|--------|------|
+| `enabled` | bool | false | master switch for the briefing loop |
+| `schedule` | string | `daily 09:00` | one string, not separate daily/weekly keys: `"daily HH:MM"` or `"weekly Weekday HH:MM"` |
+| `location` | string | digest's | IANA timezone name; empty falls back to `digest.location` (which itself defaults to `Asia/Shanghai`); an invalid timezone **refuses to boot** |
+| `interval` | duration | 1m | loop tick |
+
+Notes:
+
+- **Channels come from the owner's audience binding** (the `audiences`/`recipients` seeds and the audience API), not from this section: each app's `owner` user is expanded to their endpoints exactly like a `user:` reference. A design sketch's global `channel` key is deliberately absent — the binding is per owner, so one config serves every app.
+- **No duplicate sends**: each delivered window is claimed in the `app_briefs` ledger before anything goes out. A second replica (or a restart re-collecting the same window) loses the claim and stays silent — the ledger is the cross-replica gate, no leader lease needed. An owner bound to no channel is recorded as `skipped` with the diagnosis, not retried.
+- **Refuses to boot** on an invalid schedule or timezone (digest precedent) — no running while sick.
+- The loop runs on the **scheduler** role only (like the digest flip loop), and the console preview face (`GET /api/v1/console/apps/{id}/brief/preview`) renders in the same zone so the owner sees the window the loop will send.
+
 ## RSS pull configuration (feeds)
 
 Pull projection ([Audience Domain Model §9](/design-audience-model)): delivering to an rss-type channel projects the delivery in place into a feed entry that readers pull by category or by audience. Turning `enabled` off closes the feed endpoints and treats rss channels as unknown providers (delivery fails as a missing provider):

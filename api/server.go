@@ -15,6 +15,7 @@ import (
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/audit"
 	"github.com/cuihairu/herald/core/auth"
+	"github.com/cuihairu/herald/core/brief"
 	"github.com/cuihairu/herald/core/dedup"
 	"github.com/cuihairu/herald/core/digest"
 	"github.com/cuihairu/herald/core/escalation"
@@ -118,6 +119,11 @@ type Config struct {
 	// StatsLocation is the zone the console stats windows align to (the
 	// digest flip zone, M3-00 拍板 4; APP-M4-02). nil falls back to UTC.
 	StatsLocation *time.Location
+	// BriefLocation is the zone the §5 briefing schedule and its rendered
+	// window times live in (APP-M5-03; the brief section's own tz, falling
+	// back to the digest zone at assembly). nil keeps the preview on
+	// StatsLocation.
+	BriefLocation *time.Location
 	// Rosters supplies the silence schedule placeholder: nil keeps roster
 	// endpoints off and every roster-named silence gate open (fail open).
 	Rosters    *roster.Manager
@@ -242,8 +248,14 @@ func NewServer(config *Config) *Server {
 	}
 	if config.Console != nil {
 		handler.SetConsoleStore(config.Console)
+		// The brief send ledger (APP-M5-02) rides the same store: a
+		// store-less process keeps the ledger unwired, and SendBrief
+		// refuses — the no-ledger process must not become the one
+		// replica that double-sends.
+		notificationSvc.SetBriefLedger(config.Console)
 	}
 	handler.SetStatsLocation(config.StatsLocation)
+	handler.SetBriefLocation(config.BriefLocation)
 	// The store→registry mirror (APP-M1-08) built here and wired onto the
 	// server below: the same mirror serves the §13.1 auth gate
 	// (APP-M1-11), where every app-face request re-reads the store row
@@ -488,6 +500,13 @@ func (s *Server) limitRequestBodies(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// SendBrief hands one collected snapshot to the delivery pipeline — the
+// brief loop's send face (APP-M5-03). The ledger decides sent vs
+// skipped; the result is the caller's logging material.
+func (s *Server) SendBrief(snap brief.Snapshot, loc *time.Location) (service.BriefSendResult, error) {
+	return s.notificationSvc.SendBrief(snap, loc)
 }
 
 // Start starts the server

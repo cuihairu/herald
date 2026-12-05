@@ -256,3 +256,33 @@ func TestRenderMissingDataArms(t *testing.T) {
 func containsLine(s, sub string) bool {
 	return strings.Contains(s, sub)
 }
+
+// TestParseSchedule: the mode-annotated config key (APP-M5-03) routes to
+// the mode parsers and rejects unknown mode words; clock and weekday
+// validation rides the parsers.
+func TestParseSchedule(t *testing.T) {
+	daily, err := ParseSchedule("daily 09:00", cst)
+	if err != nil {
+		t.Fatalf("daily: %v", err)
+	}
+	if daily.Mode != Daily || daily.Hour != 9 || daily.Minute != 0 {
+		t.Fatalf("daily spec: %+v", daily)
+	}
+	weekly, err := ParseSchedule("weekly Sat 08:05", cst)
+	if err != nil {
+		t.Fatalf("weekly: %v", err)
+	}
+	if weekly.Mode != Weekly || weekly.Weekday != time.Saturday || weekly.Hour != 8 || weekly.Minute != 5 {
+		t.Fatalf("weekly spec: %+v", weekly)
+	}
+	if _, err := ParseSchedule("hourly 09:00", cst); err == nil || !strings.Contains(err.Error(), "unknown mode") {
+		t.Fatalf("unknown mode: %v", err)
+	}
+	// Clock and weekday faults surface through the same parsers.
+	if _, err := ParseSchedule("daily 25:00", cst); err == nil {
+		t.Fatal("daily clock fault must surface")
+	}
+	if _, err := ParseSchedule("weekly Funday 09:00", cst); err == nil {
+		t.Fatal("weekly weekday fault must surface")
+	}
+}

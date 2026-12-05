@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/auth"
@@ -354,4 +355,35 @@ func TestConsoleBriefStorageFaultsAre500(t *testing.T) {
 			t.Fatalf("preview on a broken history table: 500 expected, got %d (%s)", w.Code, w.Body.String())
 		}
 	})
+}
+
+// SetBriefLocation hands the preview the schedule's zone (APP-M5-03):
+// the loop renders its text in the configured zone, so the preview face
+// must show the owner the same window edges, not the stats zone or UTC.
+// Only the shape is asserted — the window moves with the wall clock.
+func TestConsoleBriefPreviewUsesBriefZone(t *testing.T) {
+	h, db := newConsoleHandler(t)
+	h.SetBriefLocation(time.FixedZone("JST", 9*3600))
+	if err := db.CreateUser("alice", "hash", "active"); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	ownerID, ok, err := db.UserIDByUsername("alice")
+	if err != nil || !ok {
+		t.Fatalf("owner id: %v %v", ok, err)
+	}
+	created, err := db.CreateAppWithSecret(ownerID, "订单服务")
+	if err != nil {
+		t.Fatalf("seed app: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/v1/console/apps/"+created.Info.AppID+"/brief/preview", nil)
+	req.SetPathValue("id", created.Info.AppID)
+	w := httptest.NewRecorder()
+	h.HandleConsoleAppBriefPreview(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview with brief zone: %d (%s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "时间窗") {
+		t.Fatalf("rendered block missing: %s", w.Body.String())
+	}
 }

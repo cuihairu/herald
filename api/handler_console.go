@@ -226,6 +226,13 @@ func (h *Handler) SetStatsLocation(loc *time.Location) {
 	h.statsLoc = loc
 }
 
+// SetBriefLocation resolves the zone the briefing schedule and its
+// rendered window times live in (APP-M5-03). Nil keeps the preview on
+// the stats zone — the same zone the sender falls back to at assembly.
+func (h *Handler) SetBriefLocation(loc *time.Location) {
+	h.briefLoc = loc
+}
+
 // consoleFailureTopN is the detail page's 失败 TOP depth (APP-M4-03).
 const consoleFailureTopN = 5
 
@@ -644,7 +651,13 @@ func (h *Handler) HandleConsoleAppBriefPreview(w http.ResponseWriter, r *http.Re
 	if clock == "" {
 		clock = "09:00"
 	}
-	loc := h.statsLoc
+	// The preview renders in the sender's zone (APP-M5-03): what the
+	// dashboard sees is exactly what the loop would deliver. nil keeps
+	// the stats zone, whose nil in turn falls back to UTC.
+	loc := h.briefLoc
+	if loc == nil {
+		loc = h.statsLoc
+	}
 	if loc == nil {
 		loc = time.UTC
 	}

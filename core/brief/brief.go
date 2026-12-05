@@ -59,6 +59,20 @@ func ParseWeekly(s string, loc *time.Location) (Spec, error) {
 	return Spec{Mode: Weekly, Hour: h, Minute: m, Weekday: day, Loc: loc}, nil
 }
 
+// ParseSchedule parses a mode-annotated schedule — "daily HH:MM" or
+// "weekly Weekday HH:MM" — the single config key the §5 briefing loop
+// runs on (APP-M5-03). An unknown mode word is an error; the clock and
+// weekday parts validate through the mode parsers.
+func ParseSchedule(s string, loc *time.Location) (Spec, error) {
+	if rest, ok := strings.CutPrefix(s, "daily"); ok {
+		return ParseDaily(rest, loc)
+	}
+	if rest, ok := strings.CutPrefix(s, "weekly"); ok {
+		return ParseWeekly(rest, loc)
+	}
+	return Spec{}, fmt.Errorf("brief: unknown mode in schedule %q, want \"daily HH:MM\" or \"weekly Weekday HH:MM\"", s)
+}
+
 func parseClock(s string) (int, int, error) {
 	h, m, err := parseHM(s)
 	if err != nil {

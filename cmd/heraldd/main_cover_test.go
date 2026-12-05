@@ -16,7 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"sync"
+
 	"github.com/alicebob/miniredis/v2"
+	"github.com/cuihairu/herald/internal/store"
 	gws "github.com/gorilla/websocket"
 )
 
@@ -640,4 +643,178 @@ func atoi(t *testing.T, s string) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+// TestServeCmdBriefChannelLifecycle is the APP-M5-03 real-channel
+// acceptance: the process boots with the briefing loop enabled, an
+// owner-bound webhook audience and a webhook provider aimed at an
+// httptest receiver, the first tick fires the most recent closed
+// window and the brief text lands on the receiver, and after a
+// SIGTERM + reboot the same window is re-collected but the ledger
+// denies the claim — the receiver sees no second post.
+func TestServeCmdBriefChannelLifecycle(t *testing.T) {
+	httpPort := freePort(t)
+	wsPort := freePort(t)
+
+	var mu sync.Mutex
+	var hits []string
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		hits = append(hits, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hook.Close()
+
+	// Seed the briefing target before boot: one owner and its app with
+	// the switch on, in the same sqlite file the server will open.
+	dsn := filepath.Join(t.TempDir(), "brief-e2e.db")
+	seed, err := store.Open(dsn)
+	if err != nil {
+		t.Fatalf("open seed store: %v", err)
+	}
+	if err := seed.CreateUser("alice", "hash", "active"); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	ownerID, ok, err := seed.UserIDByUsername("alice")
+	if err != nil || !ok {
+		t.Fatalf("owner id: %v %v", ok, err)
+	}
+	created, err := seed.CreateAppWithSecret(ownerID, "订单服务")
+	if err != nil {
+		t.Fatalf("seed app: %v", err)
+	}
+	if err := seed.SetAppBriefEnabled(created.Info.AppID, true); err != nil {
+		t.Fatalf("enable brief: %v", err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("close seed store: %v", err)
+	}
+
+	cfgYAML := fmt.Sprintf(`
+server:
+  addr: 127.0.0.1:%d
+websocket:
+  addr: 127.0.0.1:%d
+queue:
+  type: memory
+  workers: 1
+store:
+  dsn: %s
+brief:
+  enabled: true
+  schedule: "daily 09:00"
+  interval: 200ms
+providers:
+  webhook:
+    type: webhook
+    config:
+      url: %s
+      method: POST
+audiences:
+  alice:
+    recipients: [alice]
+recipients:
+  alice:
+    endpoints:
+      - type: webhook
+        target: %s
+`, httpPort, wsPort, dsn, hook.URL, hook.URL)
+	path := writeTestConfig(t, cfgYAML)
+
+	// runBoot holds the process alive for hold so the brief loop's tick
+	// (interval 200ms) actually fires before the SIGTERM — the digest
+	// lifecycle test sleeps for the same reason.
+	runBoot := func(hold time.Duration) {
+		t.Helper()
+		done := make(chan int, 1)
+		go func() { done <- serveCmd([]string{"--config", path}) }()
+		waitHTTPReady(t, fmt.Sprintf("http://127.0.0.1:%d/", httpPort), 10*time.Second)
+		time.Sleep(hold)
+		if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("send SIGTERM: %v", err)
+		}
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Fatalf("serveCmd = %d, want 0", code)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("serveCmd did not return after SIGTERM")
+		}
+	}
+
+	// First boot: the first tick must push the window's brief through
+	// the real webhook provider to the receiver.
+	runBoot(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		n := len(hits)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("webhook receiver saw no brief within 10s")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	mu.Lock()
+	first := hits[0]
+	mu.Unlock()
+	if !strings.Contains(first, "[Herald 日报]") || !strings.Contains(first, created.Info.AppID) {
+		t.Fatalf("brief text off: %q", first)
+	}
+
+	// Reboot: the loop re-collects the same (still most recent closed)
+	// window, but the ledger claims it as delivered — no second post.
+	runBoot(1 * time.Second)
+	time.Sleep(1 * time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hits) != 1 {
+		t.Fatalf("webhook receiver saw %d posts across the reboot, want 1 (ledger must deny)", len(hits))
+	}
+}
+
+// The interval clamp lives in start()'s synchronous half: booting with
+// the brief section enabled and no interval must take the 1m fallback
+// before any tick could fire (the digest flip loop's precedent), then
+// leave cleanly on SIGTERM.
+func TestServeCmdBriefDefaultsLifecycle(t *testing.T) {
+	httpPort := freePort(t)
+	wsPort := freePort(t)
+	dsn := filepath.Join(t.TempDir(), "brief-default.db")
+	cfgYAML := fmt.Sprintf(`
+server:
+  addr: 127.0.0.1:%d
+websocket:
+  addr: 127.0.0.1:%d
+queue:
+  type: memory
+  workers: 1
+store:
+  dsn: %s
+brief:
+  enabled: true
+`, httpPort, wsPort, dsn)
+	path := writeTestConfig(t, cfgYAML)
+
+	done := make(chan int, 1)
+	go func() { done <- serveCmd([]string{"--config", path}) }()
+	waitHTTPReady(t, fmt.Sprintf("http://127.0.0.1:%d/", httpPort), 10*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serveCmd = %d, want 0", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serveCmd did not return after SIGTERM")
+	}
 }

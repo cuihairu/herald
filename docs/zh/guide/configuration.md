@@ -821,6 +821,32 @@ digest:
 
 开窗时刻或时区非法、redis 连不上，一律**启动即拒起**（`cmd/heraldd/main.go` digest 接线），不带病运行。
 
+## 简报配置（brief）
+
+按应用的周期性统计简报（设计 §5，APP-M5-01..03）：每个关闭的窗口，为每个开启简报的应用渲染一条文本块——总量、成功率、失败 Top、去重拦下数——推给**应用归属人**绑定的渠道。应用是否参与由每应用开关决定（`brief_enabled`，默认开；控制台开关在 `POST /api/v1/console/apps/{id}/brief`），不在本段配置。`enabled` 关掉则简报循环不运行：
+
+```yaml
+brief:
+  enabled: true
+  schedule: "daily 09:00"       # "daily HH:MM" 或 "weekly Weekday HH:MM"；零值默认 "daily 09:00"
+  location: Asia/Shanghai       # IANA 时区；零值回退 digest.location
+  interval: 1m                  # tick（检查下一个窗口的频率）；零值默认 1m；负值启动即拒
+```
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `enabled` | bool | false | 简报循环总开关 |
+| `schedule` | string | `daily 09:00` | 单一字符串（非 daily/weekly 分键）：`"daily HH:MM"` 或 `"weekly Weekday HH:MM"` |
+| `location` | string | digest 的 | IANA 时区名；为空回退 `digest.location`（其自身默认 `Asia/Shanghai`）；非法时区**启动即拒** |
+| `interval` | duration | 1m | 循环 tick |
+
+说明：
+
+- **渠道来自归属人的受众绑定**（`audiences`/`recipients` 种子与受众 API），不在本段配置：应用的 `owner` 用户按 `user:` 引用同样的方式展开为端点。设计草图里的全局 `channel` 键有意缺席——绑定按归属人走，一份配置服务所有应用。
+- **不重复投递**：每个窗口投递前先在 `app_briefs` 台账占位。第二个副本（或重启后重收同一窗口）占位失败即保持沉默——台账就是跨副本门，无需领导租约。归属人未绑定任何渠道时记 `skipped` 并带诊断，不重试。
+- 调度串或时区非法一律**启动即拒起**（digest 先例），不带病运行。
+- 循环只在 **scheduler** 角色下运行（与 digest flip 循环一致）；控制台预览面（`GET /api/v1/console/apps/{id}/brief/preview`）用同一时区渲染，归属人看到的就是循环要发的窗口。
+
 ## RSS 拉式配置（feeds）
 
 拉式投影（[受众领域模型总纲 §9](/design-audience-model)）：投递到 rss 类渠道时就地投影成 feed 条目，读者按品类/按受众自己来拉。`enabled` 关掉则 feed 端点关闭、rss 渠道按未知 provider 处理（投递报 provider 缺失失败）：

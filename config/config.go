@@ -92,6 +92,27 @@ type HistoryConfig struct {
 	RetentionDays int `yaml:"retention_days"`
 }
 
+// BriefConfig is the §5 stats briefing section (APP-M5-03): when the
+// briefing loop runs and in which zone. Every briefing-enabled app
+// shares this one schedule — the per-app switch only gates
+// participation, it does not carry its own clock. Delivery channels are
+// not configured here: the sender resolves the owner's audience-registry
+// binding (APP-M5-02 拍板), so the design sketch's global `channel` key
+// is intentionally absent.
+type BriefConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Schedule is the single briefing schedule, "daily HH:MM" or
+	// "weekly Weekday HH:MM" (default "daily 09:00"). Invalid schedules
+	// refuse to start (digest precedent).
+	Schedule string `yaml:"schedule"`
+	// Location names the IANA timezone for the schedule window and the
+	// rendered times. Empty falls back to digest.location.
+	Location string `yaml:"location"`
+	// Interval is the loop tick (how often due windows are checked).
+	// Defaults to 1m when zero; negative values refuse to start.
+	Interval time.Duration `yaml:"interval"`
+}
+
 // Config is the herald configuration
 type Config struct {
 	Server    ServerConfig              `yaml:"server"`
@@ -141,6 +162,10 @@ type Config struct {
 	// cleanup job ages app_events/app_deliveries rows out after
 	// retention_days (default 7).
 	History HistoryConfig `yaml:"history"`
+	// Brief is the §5 stats briefing section (APP-M5-03): one schedule
+	// every briefing-enabled app shares. Disabled (the zero value) keeps
+	// the briefing loop off.
+	Brief BriefConfig `yaml:"brief"`
 	// AppRateLimit configures the Redis rate limiting of the §13.1 app face
 	// per app and operation group (APP-M1-10). Disabled (the zero value)
 	// leaves the face unthrottled and never contacts Redis.
@@ -792,6 +817,9 @@ func (c *Config) Validate() error {
 	}
 	if c.History.RetentionDays < 0 {
 		return fmt.Errorf("history.retention_days %d is negative", c.History.RetentionDays)
+	}
+	if c.Brief.Interval < 0 {
+		return fmt.Errorf("brief.interval %s is negative", c.Brief.Interval)
 	}
 	// The app face's Redis quota (APP-M1-10): an enabled section must name a
 	// resolvable backend password and non-negative quotas, otherwise the

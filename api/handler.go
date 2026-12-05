@@ -43,6 +43,10 @@ type Handler struct {
 	// statsLoc is the zone the console stats windows align to (the digest
 	// flip zone per M3-00 拍板 4); nil falls back to UTC (APP-M4-02).
 	statsLoc *time.Location
+	// briefLoc is the zone the §5 briefing schedule and its rendered
+	// window times live in (APP-M5-03); nil keeps the preview on statsLoc
+	// so a process without a brief section renders in the digest zone.
+	briefLoc *time.Location
 	// appPlatform mirrors console store writes into the runtime app
 	// registry (APP-M1-08), so the §13.1 app face authenticates the new
 	// state on the next request instead of after a restart. Nil (no

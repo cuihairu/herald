@@ -7,10 +7,12 @@ import (
 	"github.com/cuihairu/herald/config"
 	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/audience"
+	"github.com/cuihairu/herald/core/brief"
 	"github.com/cuihairu/herald/core/digest"
 	"github.com/cuihairu/herald/core/metrics"
 	"github.com/cuihairu/herald/core/queue"
 	coreruntime "github.com/cuihairu/herald/core/runtime"
+	"github.com/cuihairu/herald/core/service"
 	"github.com/cuihairu/herald/core/worker"
 	"github.com/cuihairu/herald/internal/logger"
 	"github.com/cuihairu/herald/protocol"
@@ -439,6 +441,28 @@ func flushDigest(f digestFlusher) func(digest.Batch) {
 		if err := f.FlushDigestBatch(b); err != nil {
 			logger.Error("digest summary flush failed", "audience", b.Key.AudienceID, "category", b.Key.Category, "error", err)
 		}
+	}
+}
+
+// briefSender is the slice of the API server the brief loop needs —
+// a seam so the send-result paths are testable without a live server.
+type briefSender interface {
+	SendBrief(snap brief.Snapshot, loc *time.Location) (service.BriefSendResult, error)
+}
+
+// sendBrief hands one collected snapshot to the delivery pipeline
+// (APP-M5-03). The ledger decides sent vs skipped — both are normal
+// outcomes and only logged; a pipeline error is logged loudly and the
+// loop proceeds with later windows.
+func sendBrief(s briefSender, loc *time.Location) func(brief.Snapshot) {
+	return func(snap brief.Snapshot) {
+		res, err := s.SendBrief(snap, loc)
+		if err != nil {
+			logger.Error("brief send failed", "app", snap.App.AppID, "mode", snap.Mode, "error", err)
+			return
+		}
+		logger.Info("brief send", "app", snap.App.AppID, "mode", snap.Mode,
+			"sent", res.Sent, "skipped", res.Skipped, "channels", len(res.Channels), "failed", len(res.Failed))
 	}
 }
 

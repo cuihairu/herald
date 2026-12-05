@@ -14,6 +14,7 @@ import (
 	"github.com/cuihairu/herald/core/auth"
 	"github.com/cuihairu/herald/core/callback"
 	"github.com/cuihairu/herald/core/dedup"
+	"github.com/cuihairu/herald/core/brief"
 	"github.com/cuihairu/herald/core/digest"
 	"github.com/cuihairu/herald/core/escalation"
 	"github.com/cuihairu/herald/core/feeds"
@@ -70,6 +71,15 @@ type serveDeps struct {
 	// deletes app_events/app_deliveries rows past history.retention_days.
 	// nil unless a credential store is configured.
 	historyCleaner *store.HistoryCleaner
+
+	// briefRunner carries the §5 briefing loop's ready-to-run pieces
+	// (APP-M5-03): spec, zone and collector over the credential store.
+	// nil unless brief.enabled with a store configured — start() gates
+	// the scheduler role on top.
+	briefSpec     *brief.Spec
+	briefLoc      *time.Location
+	briefInterval time.Duration
+	briefStore    *store.DB
 
 	// closers run in reverse order when the serve session ends or assembly
 	// fails, so every opened resource (queue, credential store) is released
@@ -471,6 +481,34 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 	deps.digestAgg = digestAgg
 	deps.digestLock = digestLock
 
+	// Briefing loop (APP-M5-03, design §5.3): one schedule every
+	// briefing-enabled app shares; the per-app switch only gates
+	// participation. The zone falls back to the digest zone so a fleet
+	// renders stats and briefs in one clock; an invalid brief zone or
+	// schedule is a configuration error and refuses to start (digest
+	// precedent). Dedup needs no leader lease here — the app_briefs
+	// ledger (APP-M5-02) is the cross-replica gate: replicas that both
+	// tick still double-collect, but exactly one claim wins.
+	deps.briefLoc = digestLoc
+	if cfg.Brief.Location != "" {
+		loc, err := time.LoadLocation(cfg.Brief.Location)
+		if err != nil {
+			logger.Error("brief location invalid", "error", err)
+			return deps.fail()
+		}
+		deps.briefLoc = loc
+	}
+	if cfg.Brief.Enabled && credStore != nil {
+		spec, err := brief.ParseSchedule(orDefault(cfg.Brief.Schedule, "daily 09:00"), deps.briefLoc)
+		if err != nil {
+			logger.Error("brief schedule invalid", "error", err)
+			return deps.fail()
+		}
+		deps.briefSpec = &spec
+		deps.briefInterval = cfg.Brief.Interval
+		deps.briefStore = credStore
+	}
+
 	// The audience registries (关系详设 §2/§3) are shared by every
 	// 触发面/拉取面 feature: feeds resolve private tokens and check
 	// relations at read time, source entries write follows/unfollows,
@@ -661,6 +699,7 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		Keys:                credStore,
 		Console:             credStore,
 		StatsLocation:       digestLoc,
+		BriefLocation:       deps.briefLoc,
 		TemplateManager:     templateMgr,
 		WorkerRegistry:      registry,
 		Metrics:             metricsSampler,
@@ -768,6 +807,23 @@ func (d *serveDeps) start(ctx context.Context, cancel context.CancelFunc) {
 		logger.Info("digest flip loop started", "daily", orDefault(d.cfg.Digest.Daily, "09:00"),
 			"weekly", orDefault(d.cfg.Digest.Weekly, "Mon 09:00"), "interval", interval,
 			"leader_lease", d.digestLock != nil)
+	}
+
+	// Brief loop (APP-M5-03, design §5.3): the scheduler collects one
+	// snapshot per briefing-enabled app and hands it to the delivery
+	// pipeline; the app_briefs ledger (APP-M5-02) keeps multi-instance
+	// fleets and re-triggers from double-sending, so no leader lease
+	// rides along. The first tick emits the most recent closed window —
+	// a restart does not skip (nor re-send, ledger-decided) a window
+	// that closed while the process was down.
+	if d.cfg.Server.HasRole(config.RoleScheduler) && d.briefSpec != nil {
+		interval := d.briefInterval
+		if interval <= 0 {
+			interval = time.Minute
+		}
+		go brief.Loop(ctx, store.StoreCollector{DB: d.briefStore}, *d.briefSpec, interval, sendBrief(d.srv, d.briefLoc))
+		logger.Info("brief loop started", "schedule", orDefault(d.cfg.Brief.Schedule, "daily 09:00"),
+			"location", d.briefLoc.String(), "interval", interval)
 	}
 
 	// Source reconcile loop (rule 3 对账): sweeps active surfaces against
