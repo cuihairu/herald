@@ -228,6 +228,65 @@ sudo systemctl enable herald herald-worker
 sudo systemctl start herald herald-worker
 ```
 
+## Behind an API Gateway (APISIX)
+
+`heraldd serve` can sit behind an API gateway on its own domain: clients
+reach `https://notify.example.com`, the gateway terminates TLS and routes
+into the internal bind address. Herald neither binds nor advertises the
+public domain — it only needs to know it for the URLs it prints.
+
+### Configuration
+
+```yaml
+server:
+  addr: ":8080"                       # the gateway's upstream; bind to a private interface
+  public_base_url: "https://notify.example.com"   # the domain clients use
+```
+
+`server.public_base_url` must be a bare origin (no path, query, or
+fragment) — herald appends fixed paths to it. When set, `GET /api/v1/feeds`
+returns absolute feed addresses the dashboard can copy, and the RSS channel
+`<link>` defaults to it when `feeds.link` is unset. Empty (the default)
+keeps every public URL relative, exactly as before the field existed.
+
+### APISIX route configuration
+
+A ready-to-render standalone sample lives at
+`docs/deploy/apisix/apisix.yaml.template`. Render it from your config and
+generate the route table:
+
+```bash
+go run ./tools/apisixgen -config config.yaml -out apisix.yaml -routes routes.md
+```
+
+The command never starts APISIX. It renders the template (the upstream
+node from `server.addr`, the `hosts` block from `server.public_base_url`)
+and proves coverage: every HTTP face registered in `api/server.go` must be
+served by a gateway route, so a route that lags the API surface fails here
+instead of 404ing in production. The generated table lists each registered
+path, the auth surface guarding it, and the gateway route carrying it.
+
+The sample routes `/api/v1/*` and `/feeds/*` to herald. The websocket
+management channel (`websocket.addr`, default `:8081`) is deliberately not
+routed: it is the worker control plane and stays on its own bind with
+`websocket.auth_token` (config validation refuses a non-loopback bind
+without one).
+
+### Rate limits behind the gateway
+
+- Herald's per-app Redis quotas answer `429` with `Retry-After` on an
+  over-quota app and `503` when the quota backend is unreachable. APISIX
+  forwards upstream status lines and headers untouched, so the SDK
+  contract survives the gateway. Do not attach `limit-count` /
+  `limit-req` to the API route unless you accept the gateway's own 429
+  body replacing herald's on those responses.
+- Herald's per-IP login/register limits key on the direct connection
+  peer, so behind a gateway every external client shares the gateway's
+  IP bucket. That is a documented limitation, not a passthrough gap:
+  herald does not trust `X-Forwarded-For` today, because honoring it
+  without a trusted-proxy contract would let clients spoof their way
+  past the limiter.
+
 ## Health Check
 
 ```bash

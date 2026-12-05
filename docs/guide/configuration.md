@@ -28,6 +28,7 @@ server:
   max_request_body_bytes: 1048576  # global default: 1 MiB
   request_body_limits:             # optional: tighten per-route limits by URL path glob
     "/api/v1/notify": 262144       # 256 KiB
+  public_base_url: ""              # optional: bare origin clients reach when an API gateway fronts serve on its own domain (empty = relative URLs; feeds + RSS link use it)
 
 # Provider configuration
 providers:

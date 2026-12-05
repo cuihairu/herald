@@ -3,6 +3,12 @@
 server:
   addr: ":8080"
   timeout: 30s
+  # 独立域名 / API 网关（APP-M1-09）：serve 被网关（如 APISIX）前置到独立域名时，
+  # 对外的来源地址。仪表盘复制的 feed 地址与 RSS 频道链接由它拼出；
+  # 留空保持相对路径不变。必须是不带路径/查询的裸 origin（http/https）。
+  # 路由配置样例与本地冒烟：docs/deploy/apisix/apisix.yaml.template +
+  # `go run ./tools/apisixgen -config config.yaml`。
+  # public_base_url: "https://notify.example.com"
 
 # API 鉴权：公网/通配绑定必须开启并至少配置一枚 api key，否则 heraldd 拒绝启动
 # （关闭鉴权时 server.addr 只能绑 loopback）。api_keys 的 key 是密钥本身，

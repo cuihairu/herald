@@ -25,6 +25,7 @@ heraldd worker --config worker.yaml
 server:
   addr: ":8080"
   timeout: 30s
+  public_base_url: ""              # 可选：serve 被网关前置到独立域名时对外的裸 origin（留空保持相对路径；feed 地址与 RSS 频道链接使用它）
 
 # Provider 配置
 providers:
