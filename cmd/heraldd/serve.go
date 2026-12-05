@@ -7,6 +7,7 @@ import (
 	"github.com/cuihairu/herald/config"
 	"github.com/cuihairu/herald/core"
 	"github.com/cuihairu/herald/core/ack"
+	"github.com/cuihairu/herald/core/appratelimit"
 	"github.com/cuihairu/herald/core/apps"
 	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/audit"
@@ -529,6 +530,22 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		}
 	}
 
+	// APP-M1-10: the app face's Redis quota. Opt-in — the zero section
+	// leaves the face unthrottled and never touches Redis. The limiter
+	// pings its backend, so a misconfigured address answers here rather
+	// than at the first dispatch; a backend that dies later is a 503 on
+	// that route, never a silent allow.
+	var appRateLimit appratelimit.Limiter
+	if cfg.AppRateLimit.Enabled {
+		appRateLimit, err = appratelimit.NewFromConfig(cfg.AppRateLimit)
+		if err != nil {
+			logger.Error("app rate limiter unavailable", "addr", cfg.AppRateLimit.Addr, "error", err)
+			return deps.fail()
+		}
+		logger.Info("app rate limiter enabled", "addr", cfg.AppRateLimit.Addr, "db", cfg.AppRateLimit.DB)
+		deps.closers = append(deps.closers, func() { _ = appRateLimit.Close() })
+	}
+
 	// §13.5 webhook 回调: delivery settles and unsubscribe backflow flow
 	// to the app's registered URL through the same queue→worker pipeline;
 	// apps without callback config simply never see tasks.
@@ -652,6 +669,7 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		Filter:              audience.NewFilter(relations, surfaces),
 		Audit:               auditStore,
 		Apps:                appRegistry,
+		AppRateLimit:        appRateLimit,
 		SourceSurfaces:      surfaces,
 		SourceBot: api.BotSourceConfig{
 			Secret:   cfg.Sources.Bot.Secret,
