@@ -74,3 +74,21 @@ func TestBackendSQLPrecedence(t *testing.T) {
 		})
 	}
 }
+
+// SetMaxOpenConns only applies a positive cap: 0 and negative values keep
+// the dialect's own default pool behaviour.
+func TestSetMaxOpenConnsOnlyAppliesPositiveCaps(t *testing.T) {
+	db := tempStore(t)
+	defer func() { _ = db.Close() }()
+
+	db.SetMaxOpenConns(3)
+	if got := db.sql.Stats().MaxOpenConnections; got != 3 {
+		t.Fatalf("MaxOpenConns = %d after SetMaxOpenConns(3), want 3", got)
+	}
+	for _, n := range []int{0, -2} {
+		db.SetMaxOpenConns(n)
+		if got := db.sql.Stats().MaxOpenConnections; got != 3 {
+			t.Fatalf("MaxOpenConns = %d after SetMaxOpenConns(%d), want the previous 3", got, n)
+		}
+	}
+}

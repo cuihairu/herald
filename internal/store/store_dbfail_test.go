@@ -32,12 +32,17 @@ type scriptedStep struct {
 	rows        [][]driver.Value // successful query result (empty slice = sql.ErrNoRows)
 	rowsNextErr error            // error surfaced by rows.Err() after the scripted rows
 	resultRows  int64            // RowsAffected of a successful exec
+	resultErr   error            // fail the result's RowsAffected report
 }
 
 func stepFail(err error) scriptedStep { return scriptedStep{err: err} }
 func stepRows(r ...[]driver.Value) scriptedStep {
 	return scriptedStep{rows: r}
 }
+
+// stepResultErr scripts a successful exec whose RowsAffected report
+// itself fails — the arm the bounded cleanup loop surfaces per table.
+func stepResultErr(err error) scriptedStep { return scriptedStep{resultErr: err} }
 
 // stepRowsNextErr scripts a query that yields one valid row and then an
 // iteration error — the arm rows.Err() reports after the loop breaks.
@@ -110,8 +115,17 @@ func (s *scriptedStmt) Exec([]driver.Value) (driver.Result, error) {
 	if step.err != nil {
 		return nil, step.err
 	}
+	if step.resultErr != nil {
+		return failingResult{err: step.resultErr}, nil
+	}
 	return driver.RowsAffected(step.resultRows), nil
 }
+
+// failingResult is a successful exec whose row-count report fails.
+type failingResult struct{ err error }
+
+func (r failingResult) LastInsertId() (int64, error) { return 0, r.err }
+func (r failingResult) RowsAffected() (int64, error) { return 0, r.err }
 
 func (s *scriptedStmt) Query([]driver.Value) (driver.Rows, error) {
 	step, err := s.c.pop()

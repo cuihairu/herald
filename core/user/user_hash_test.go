@@ -45,3 +45,21 @@ func TestChangePasswordStoresTheNewHash(t *testing.T) {
 }
 
 var _ = errors.New
+
+// PasswordHash exposes the manager's credential for the mirror faces
+// (SeedAdminPasswordStore); an unknown username reports ok=false rather
+// than an empty hash that reads like a credential.
+func TestPasswordHashReportsUnknownUsers(t *testing.T) {
+	m := NewManager()
+	if err := m.CreateDefaultUser("admin", "initial"); err != nil {
+		t.Fatal(err)
+	}
+
+	hash, ok := m.PasswordHash("admin")
+	if !ok || hash == "" {
+		t.Fatalf("known user: hash=%q ok=%v", hash, ok)
+	}
+	if hash, ok := m.PasswordHash("ghost"); ok || hash != "" {
+		t.Fatalf("unknown user: hash=%q ok=%v, want empty and false", hash, ok)
+	}
+}

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -120,5 +121,130 @@ func TestSeedAdminPasswordStore(t *testing.T) {
 	// No store wired: a no-op, not an error.
 	if err := a.SeedAdminPasswordStore(nil); err != nil {
 		t.Fatalf("nil store seed: %v", err)
+	}
+}
+
+// meCall drives HandleMe with a bearer token.
+func meCall(a *Auth, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("GET", "/me", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	a.HandleMe(w, req)
+	return w
+}
+
+// Storage faults in the credential store must refuse the seed, not boot a
+// half-mirrored admin set.
+func TestSeedAdminPasswordStoreFaultArms(t *testing.T) {
+	a := New(&Config{
+		Enabled:    true,
+		SecretKey:  "seed-secret",
+		AdminUser:  map[string]string{"root": "root-password"},
+		LoginBurst: 1000,
+	})
+
+	read := &failingPasswordStore{hashErr: errors.New("credential store unreadable")}
+	if err := a.SeedAdminPasswordStore(read); err == nil {
+		t.Fatal("a failing credential read must refuse the seed")
+	}
+	write := &failingPasswordStore{}
+	if err := a.SeedAdminPasswordStore(write); err == nil {
+		t.Fatal("a failing credential write must refuse the seed")
+	}
+}
+
+// An admin username with no in-memory credential is skipped, not minted:
+// the mirror only persists hashes the config actually holds.
+func TestSeedAdminPasswordStoreSkipsUnseededAdmin(t *testing.T) {
+	a := New(&Config{
+		Enabled:    true,
+		SecretKey:  "seed-secret",
+		AdminUser:  map[string]string{"root": "root-password"},
+		LoginBurst: 1000,
+	})
+	a.adminUsers = append(a.adminUsers, "ghost")
+
+	us := newMemUserStore()
+	if err := a.SeedAdminPasswordStore(us); err != nil {
+		t.Fatalf("seed with an unseeded admin: %v", err)
+	}
+	if _, ok, _ := us.PasswordHash("ghost"); ok {
+		t.Fatal("an admin without an in-memory credential must not be minted")
+	}
+}
+
+// The store-login fallback refuses instead of authenticating when the
+// credential read fails, the username is unknown, the identity row is
+// missing, or the identity lookup errors.
+func TestStoreLoginFallbackRefusals(t *testing.T) {
+	a1, us := newRegisterAuth(t, RegistrationOpen)
+	rec := registerCall(a1, "10.0.0.11", `{"username":"resident","password":"resident-pass"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register: %d %q", rec.Code, rec.Body.String())
+	}
+
+	a2 := restartedAuth(t, us)
+	if code, _ := loginBody(t, loginCall(a2, "nobody", "whatever")); code != http.StatusUnauthorized {
+		t.Fatalf("unknown username: %d, want 401", code)
+	}
+
+	// Dead credential store: the fallback fails closed.
+	a3 := restartedAuth(t, us)
+	a3.SetPasswordStore(&failingPasswordStore{hashErr: errors.New("credential store unreadable")})
+	if code, _ := loginBody(t, loginCall(a3, "resident", "resident-pass")); code != http.StatusUnauthorized {
+		t.Fatalf("failing credential read: %d, want 401", code)
+	}
+
+	// Credential without a users row: the fallback cannot mint an
+	// identity it cannot resolve.
+	us.mu.Lock()
+	delete(us.ids, "resident")
+	us.mu.Unlock()
+	if code, _ := loginBody(t, loginCall(a2, "resident", "resident-pass")); code != http.StatusUnauthorized {
+		t.Fatalf("missing users row: %d, want 401", code)
+	}
+
+	// Dead identity store: same refusal, different arm.
+	a4 := restartedAuth(t, us)
+	stub := &stubUserStore{idErr: errors.New("identity store unreadable")}
+	stub.hashes = us.hashes
+	stub.status = us.status
+	stub.ids = us.ids
+	a4.SetRegistration(RegistrationOpen, stub)
+	a4.SetPasswordStore(stub)
+	if code, _ := loginBody(t, loginCall(a4, "resident", "resident-pass")); code != http.StatusUnauthorized {
+		t.Fatalf("failing identity lookup: %d, want 401", code)
+	}
+}
+
+// A store-only account answers /me from its validated claims while the
+// users row says active; pending and disabled rows are refused exactly
+// like the login gate, from the same row.
+func TestStoreOnlyAccountMeFallback(t *testing.T) {
+	a1, us := newRegisterAuth(t, RegistrationOpen)
+	rec := registerCall(a1, "10.0.0.12", `{"username":"stranger","password":"stranger-pass"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register: %d %q", rec.Code, rec.Body.String())
+	}
+
+	a2 := restartedAuth(t, us)
+	code, out := loginBody(t, loginCall(a2, "stranger", "stranger-pass"))
+	if code != http.StatusOK || out.Token == "" {
+		t.Fatalf("login: %d %q", code, rec.Body.String())
+	}
+	token := out.Token
+
+	if me := meCall(a2, token); me.Code != http.StatusOK {
+		t.Fatalf("active store account /me: %d %q", me.Code, me.Body.String())
+	}
+
+	us.setStatus(t, "stranger", UserStatusPending)
+	if me := meCall(a2, token); me.Code != http.StatusForbidden {
+		t.Fatalf("pending store account /me: %d %q", me.Code, me.Body.String())
+	}
+
+	us.setStatus(t, "stranger", UserStatusDisabled)
+	if me := meCall(a2, token); me.Code != http.StatusForbidden {
+		t.Fatalf("disabled store account /me: %d %q", me.Code, me.Body.String())
 	}
 }

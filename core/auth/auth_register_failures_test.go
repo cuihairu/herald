@@ -22,6 +22,7 @@ type stubUserStore struct {
 	mu        sync.Mutex
 	createErr error
 	statusErr error
+	idErr     error
 	onCreate  func(username string)
 }
 
@@ -51,9 +52,32 @@ func (s *stubUserStore) UserStatus(username string) (string, bool, error) {
 	return s.memUserStore.UserStatus(username)
 }
 
-// failingPasswordStore accepts the hash in memory but refuses to persist.
+// UserIDByUsername delegates to the memory table unless an id failure is
+// scripted (the store-login fallback's dead-store arm).
+func (s *stubUserStore) UserIDByUsername(username string) (string, bool, error) {
+	s.mu.Lock()
+	err := s.idErr
+	s.mu.Unlock()
+	if err != nil {
+		return "", false, err
+	}
+	return s.memUserStore.UserIDByUsername(username)
+}
+
+// failingPasswordStore accepts the hash in memory but refuses to persist;
+// hashErr scripts a read failure on top (the store-login fallback's dead
+// store arm).
 type failingPasswordStore struct {
 	memUserStore
+
+	hashErr error
+}
+
+func (f *failingPasswordStore) PasswordHash(username string) (string, bool, error) {
+	if f.hashErr != nil {
+		return "", false, f.hashErr
+	}
+	return f.memUserStore.PasswordHash(username)
 }
 
 func (f *failingPasswordStore) SetPasswordHash(username, hash string) error {
