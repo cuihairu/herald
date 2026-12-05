@@ -423,21 +423,24 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 	// Digest aggregator (关系详设 §10): built here so the API server
 	// serves with folding active from the first request. Invalid
 	// schedules are configuration errors and refuse to start.
+	// The flip timezone defaults to Asia/Shanghai (关系详设 §10) and is
+	// resolved unconditionally: the same zone drives the console stats
+	// windows (M3-00 拍板 4), and an invalid name is a config error in
+	// every mode — it must not hide behind a fallback zone.
+	digestLoc, err := time.LoadLocation(orDefault(cfg.Digest.Location, "Asia/Shanghai"))
+	if err != nil {
+		logger.Error("digest location invalid", "error", err)
+		return deps.fail()
+	}
 	var digestAgg *digest.Aggregator
 	var digestLock *digest.LeaderLock
 	if cfg.Digest.Enabled {
-		// The flip timezone defaults to Asia/Shanghai (关系详设 §10).
-		loc, err := time.LoadLocation(orDefault(cfg.Digest.Location, "Asia/Shanghai"))
-		if err != nil {
-			logger.Error("digest location invalid", "error", err)
-			return deps.fail()
-		}
-		dailySpec, err := digest.ParseDaily(orDefault(cfg.Digest.Daily, "09:00"), loc)
+		dailySpec, err := digest.ParseDaily(orDefault(cfg.Digest.Daily, "09:00"), digestLoc)
 		if err != nil {
 			logger.Error("digest daily schedule invalid", "error", err)
 			return deps.fail()
 		}
-		weeklySpec, err := digest.ParseWeekly(orDefault(cfg.Digest.Weekly, "Mon 09:00"), loc)
+		weeklySpec, err := digest.ParseWeekly(orDefault(cfg.Digest.Weekly, "Mon 09:00"), digestLoc)
 		if err != nil {
 			logger.Error("digest weekly schedule invalid", "error", err)
 			return deps.fail()
@@ -652,6 +655,7 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		Auth:                a,
 		Keys:                credStore,
 		Console:             credStore,
+		StatsLocation:       digestLoc,
 		TemplateManager:     templateMgr,
 		WorkerRegistry:      registry,
 		Metrics:             metricsSampler,

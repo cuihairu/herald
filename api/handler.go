@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cuihairu/herald/core"
 	"github.com/cuihairu/herald/core/ack"
@@ -39,20 +40,23 @@ type Handler struct {
 	rostersManager   *roster.Manager
 	keysDB           *store.DB
 	consoleDB        *store.DB
+	// statsLoc is the zone the console stats windows align to (the digest
+	// flip zone per M3-00 拍板 4); nil falls back to UTC (APP-M4-02).
+	statsLoc *time.Location
 	// appPlatform mirrors console store writes into the runtime app
 	// registry (APP-M1-08), so the §13.1 app face authenticates the new
 	// state on the next request instead of after a restart. Nil (no
 	// registry wired) keeps the console store-only.
-	appPlatform *appplatform.Mirror
-	ackStore         ack.Store
-	escalation       *escalation.Manager
-	incidents        *incident.Store
-	cardEncryptKey   string
-	idempotency      *notifyIdempotency
-	feedStore        *feeds.Store
-	feedMeta         feeds.ChannelMeta
-	feedSurfaces     *audience.SurfaceRegistry
-	feedRelations    *audience.Registry
+	appPlatform    *appplatform.Mirror
+	ackStore       ack.Store
+	escalation     *escalation.Manager
+	incidents      *incident.Store
+	cardEncryptKey string
+	idempotency    *notifyIdempotency
+	feedStore      *feeds.Store
+	feedMeta       feeds.ChannelMeta
+	feedSurfaces   *audience.SurfaceRegistry
+	feedRelations  *audience.Registry
 	// §8 source adapters: the registry mutator, the reverse identity
 	// index, and the two platform entry configs (empty config = that
 	// endpoint stays 404).

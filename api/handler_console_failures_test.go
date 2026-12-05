@@ -3,11 +3,14 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -59,7 +62,7 @@ func consoleRequestAs(t *testing.T, h *Handler, id *auth.Identity, method, path,
 	}
 	w := httptest.NewRecorder()
 	switch {
-	case path == "/api/v1/console/apps":
+	case path == "/api/v1/console/apps" || strings.HasPrefix(path, "/api/v1/console/apps?"):
 		h.HandleConsoleApps(w, req)
 	case strings.HasPrefix(path, "/api/v1/console/users"):
 		if strings.HasSuffix(path, "/approve") {
@@ -343,6 +346,176 @@ func TestConsoleMirrorSyncFailureKeepsTheWrite(t *testing.T) {
 	appID := dataOf(t, decodeOf(t, w))["info"].(map[string]any)["app_id"].(string)
 	if _, err := db.AppByAppID(appID); err != nil {
 		t.Fatalf("store write lost under a broken mirror: %v", err)
+	}
+}
+
+// APP-M4-02 acceptance: the opt-in stats_window summary rides the list
+// face — the window echoes its aligned bounds (§4), per-app rows carry
+// counts plus the terminal-only rate (§6: an in-flight row counts in
+// total but not in the denominator; zero terminal rows answer null), an
+// app without history answers the empty shape, and without the parameter
+// the rows are exactly the M1-06 wire shape.
+func TestConsoleAppStatsWindow(t *testing.T) {
+	h, db, _ := openConsoleFixture(t)
+	seedConsoleAdmin(t, h.consoleDB, "admin")
+	appID := consoleCreateApp(t, h, "Stats")
+
+	// Two delivered, one failed, one dead (the failure side), one still
+	// in flight — five rows inside any plausible 24h window.
+	anchor := time.Now().Add(-2 * time.Hour).Truncate(time.Hour)
+	batch := []*store.AppDelivery{}
+	for i, st := range []string{"delivered", "delivered", "failed", "dead", "delivering"} {
+		batch = append(batch, &store.AppDelivery{
+			ID: fmt.Sprintf("st-%d", i), AppID: appID, Provider: "email", Status: st,
+			Source: "app:" + appID, CreatedAt: anchor, UpdatedAt: anchor,
+		})
+	}
+	if err := db.SaveAppDeliveries(batch); err != nil {
+		t.Fatalf("seed stats rows: %v", err)
+	}
+	// A second app with no history at all: the empty-data state.
+	emptyID := consoleCreateApp(t, h, "Empty")
+
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps?stats_window=24h", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("stats window list: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	data := dataOf(t, decodeOf(t, w))
+	meta, ok := data["stats_window"].(map[string]any)
+	if !ok {
+		t.Fatalf("stats_window meta missing: %v", data)
+	}
+	if meta["window"] != "24h" {
+		t.Fatalf("window label: %v", meta["window"])
+	}
+	since, err := time.Parse(time.RFC3339, meta["since"].(string))
+	if err != nil {
+		t.Fatalf("since %v: %v", meta["since"], err)
+	}
+	until, err := time.Parse(time.RFC3339, meta["until"].(string))
+	if err != nil {
+		t.Fatalf("until %v: %v", meta["until"], err)
+	}
+	if until.Sub(since) != 24*time.Hour {
+		t.Fatalf("window span: %v -> %v", since, until)
+	}
+	// §4 alignment: the end sits on a whole-hour edge in the zone.
+	if until.Minute() != 0 || until.Second() != 0 || until.Nanosecond() != 0 {
+		t.Fatalf("until must be an hour edge: %v", until)
+	}
+
+	rows, _ := data["apps"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("want both apps, got %d", len(rows))
+	}
+	statsByID := map[string]map[string]any{}
+	for _, r := range rows {
+		m := r.(map[string]any)
+		st, ok := m["stats"].(map[string]any)
+		if !ok {
+			t.Fatalf("row %v carries no stats", m["app_id"])
+		}
+		statsByID[m["app_id"].(string)] = st
+	}
+	st := statsByID[appID]
+	if st["total"].(float64) != 5 || st["delivered"].(float64) != 2 || st["failed"].(float64) != 2 {
+		t.Fatalf("counts: %+v", st)
+	}
+	// §6: 2 delivered over 4 terminal rows; the in-flight row is excluded.
+	if rate, _ := st["success_rate"].(float64); math.Abs(rate-0.5) > 1e-9 {
+		t.Fatalf("success rate: want 0.5, got %v", st["success_rate"])
+	}
+	empty := statsByID[emptyID]
+	if empty["total"].(float64) != 0 || empty["success_rate"] != nil {
+		t.Fatalf("empty app must answer zero counts and a null rate: %+v", empty)
+	}
+
+	// Without the parameter the face is byte-compatible with M1-06: no
+	// stats key on the rows, no window meta.
+	w = consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("plain list: %d", w.Code)
+	}
+	data = dataOf(t, decodeOf(t, w))
+	if _, has := data["stats_window"]; has {
+		t.Fatalf("plain list must omit stats_window: %v", data)
+	}
+	for _, r := range data["apps"].([]any) {
+		if _, has := r.(map[string]any)["stats"]; has {
+			t.Fatalf("plain list must omit stats: %v", r)
+		}
+	}
+
+	// An unknown window name is a 400, not a silent fallback.
+	if w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps?stats_window=48h", ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown window: expected 400, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// The 7d window aligns its end to the configured zone's midnight: in
+	// Shanghai the end reads 00:00 local, whatever the absolute clock.
+	sh, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load tz: %v", err)
+	}
+	h.SetStatsLocation(sh)
+	w = consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps?stats_window=7d", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("7d list: %d (%s)", w.Code, w.Body.String())
+	}
+	meta = dataOf(t, decodeOf(t, w))["stats_window"].(map[string]any)
+	until, err = time.Parse(time.RFC3339, meta["until"].(string))
+	if err != nil {
+		t.Fatalf("7d until %v: %v", meta["until"], err)
+	}
+	if until.Sub(since) == 24*time.Hour {
+		t.Fatalf("7d window must span 7 days: %v -> %v", meta["since"], meta["until"])
+	}
+	local := until.In(sh)
+	if local.Hour() != 0 || local.Minute() != 0 || local.Second() != 0 {
+		t.Fatalf("7d end must sit on the zone's midnight: %v", local)
+	}
+
+	// Owner scoping rides the summary too: alice's list holds only her app.
+	seedConsoleAdmin(t, h.consoleDB, "alice")
+	alice := &auth.Identity{UserID: "usr_alice", Username: "alice", Role: auth.RoleUser}
+	w = consoleRequestAs(t, h, alice, http.MethodPost, "/api/v1/console/apps", `{"display_name":"Alice Only"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("alice create: %d (%s)", w.Code, w.Body.String())
+	}
+	aliceApp := dataOf(t, decodeOf(t, w))["info"].(map[string]any)["app_id"].(string)
+	w = consoleRequestAs(t, h, alice, http.MethodGet, "/api/v1/console/apps?stats_window=24h", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("alice stats list: %d (%s)", w.Code, w.Body.String())
+	}
+	data = dataOf(t, decodeOf(t, w))
+	rows = data["apps"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["app_id"] != aliceApp {
+		t.Fatalf("alice must see only her app: %v", rows)
+	}
+}
+
+// A stats read that fails storage takes the whole summary down with a
+// 500 — the rows are gone, so a silently stat-less list would lie. The
+// fault must land on the stats query only: app_deliveries is rebuilt
+// keeping just app_id, the one column the list's COUNT subquery needs,
+// so the list succeeds and the status/created_at reads are what break.
+func TestConsoleAppStatsReadFailureIs500(t *testing.T) {
+	h, _, dbPath := openConsoleFixture(t)
+	seedConsoleAdmin(t, h.consoleDB, "admin")
+	consoleCreateApp(t, h, "Doomed")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`DROP TABLE app_deliveries; CREATE TABLE app_deliveries (app_id TEXT)`); err != nil {
+		t.Fatalf("gut history table: %v", err)
+	}
+
+	w := consoleRequestAs(t, h, consoleAdminID, http.MethodGet, "/api/v1/console/apps?stats_window=24h", "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("stats on a broken history store: expected 500, got %d (%s)", w.Code, w.Body.String())
 	}
 }
 

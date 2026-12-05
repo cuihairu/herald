@@ -109,6 +109,9 @@ type Config struct {
 	// loader consumes at startup (serve.go), so a console-created app
 	// authenticates from the next process start on.
 	Console *store.DB
+	// StatsLocation is the zone the console stats windows align to (the
+	// digest flip zone, M3-00 拍板 4; APP-M4-02). nil falls back to UTC.
+	StatsLocation *time.Location
 	// Rosters supplies the silence schedule placeholder: nil keeps roster
 	// endpoints off and every roster-named silence gate open (fail open).
 	Rosters    *roster.Manager
@@ -234,6 +237,7 @@ func NewServer(config *Config) *Server {
 	if config.Console != nil {
 		handler.SetConsoleStore(config.Console)
 	}
+	handler.SetStatsLocation(config.StatsLocation)
 	if config.Console != nil && config.Apps != nil {
 		// APP-M1-08: console credential and app-state writes fold into the
 		// running registry, so the app face authenticates them at once.

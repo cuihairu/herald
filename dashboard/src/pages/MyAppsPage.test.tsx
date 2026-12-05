@@ -31,13 +31,17 @@ const apps = [
     app_id: 'her_aaaa1111aaaa1111', owner_username: 'alice', display_name: '订单服务通知',
     environment: 'prod', status: 'active', created_at: '2026-11-01T10:00:00Z',
     active_secrets: 2, deliveries: 12, events: 15,
+    stats: { total: 5, delivered: 4, failed: 1, success_rate: 0.8 },
   },
   {
     app_id: 'her_bbbb2222bbbb2222', owner_username: 'alice', display_name: '灰度监控',
     environment: '', status: 'disabled', created_at: '2026-11-02T10:00:00Z',
     active_secrets: 0, deliveries: 0, events: 0,
+    stats: { total: 0, delivered: 0, failed: 0, success_rate: null },
   },
 ]
+
+const statsMeta = { window: '24h', since: '2026-12-05T16:00:00Z', until: '2026-12-06T16:00:00Z' }
 
 // 两把活跃 key 并存：轮换上限与吊销二选一的场景。
 const twoKeys = [
@@ -69,7 +73,9 @@ describe('MyAppsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     stubClipboard(() => Promise.resolve())
-    apiMocks.getMyApps.mockResolvedValue({ data: { apps, count: apps.length } })
+    apiMocks.getMyApps.mockResolvedValue({
+      data: { apps, count: apps.length, stats_window: statsMeta },
+    })
   })
 
   it('lists my apps with masked credential counts', async () => {
@@ -82,6 +88,71 @@ describe('MyAppsPage', () => {
     expect(screen.getByText('0 把活跃')).toBeInTheDocument()
     // 两行各一个详情入口。
     expect(screen.getAllByRole('button', { name: '详情' })).toHaveLength(2)
+  })
+
+  it('renders the windowed stats summary with the server range', async () => {
+    render(<MyAppsPage />)
+    // 时间范围用后端下发的字符串原样标注。
+    expect(await screen.findByText('订单服务通知')).toBeInTheDocument()
+    expect(screen.getByText(/2026-12-05T16:00:00Z ~ 2026-12-06T16:00:00Z/)).toBeInTheDocument()
+    expect(screen.getByText('5 条 · 成功率 80.0%')).toBeInTheDocument()
+    // 空数据是明确标注，不是空白。
+    expect(screen.getByText('无投递')).toBeInTheDocument()
+  })
+
+  it('falls back to dashes when the backend omits stats', async () => {
+    const bare = apps.map(({ stats, ...rest }) => rest)
+    apiMocks.getMyApps.mockResolvedValue({
+      data: {
+        apps: [...bare, { ...bare[0], display_name: '在途应用', stats: { total: 1, delivered: 0, failed: 0, success_rate: null } }],
+        count: 3,
+      },
+    })
+    render(<MyAppsPage />)
+    expect(await screen.findByText('在途应用')).toBeInTheDocument()
+    // 有投递但没有终态：计数照常，成功率按 §6 答「无判定」而非 0%。
+    expect(screen.getByText('1 条 · 成功率 —')).toBeInTheDocument()
+    // 无 stats 字段的行回退破折号，subtitle 也不出现。
+    expect(screen.getAllByText('—')).toHaveLength(2)
+    expect(screen.queryByText(/投递统计窗口/)).not.toBeInTheDocument()
+  })
+
+  it('renders an empty credential table when the detail omits secrets', async () => {
+    apiMocks.getMyApp.mockResolvedValue({ data: { app: detailA.app } })
+    render(<MyAppsPage />)
+    const buttons = await screen.findAllByRole('button', { name: '详情' })
+    await user.click(buttons[0])
+    const drawer = await screen.findByRole('dialog')
+    await within(drawer).findByText('订单服务通知')
+    expect(within(drawer).getAllByText('No data').length).toBeGreaterThan(0)
+    expect(within(drawer).queryByText(/her_sk_.*••••/)).not.toBeInTheDocument()
+  })
+
+  it('closes the create modal on cancel without calling the api', async () => {
+    render(<MyAppsPage />)
+    await user.click(await screen.findByRole('button', { name: /创\s*建\s*应\s*用/ }))
+    const dlg = await screen.findByRole('dialog')
+    await user.click(within(dlg).getByRole('button', { name: /取\s*消/ }))
+    await expectLeaving(dlg)
+    expect(apiMocks.createMyApp).not.toHaveBeenCalled()
+  })
+
+  it('closes the detail drawer from the header button', async () => {
+    apiMocks.getMyApp.mockResolvedValue({ data: detailA })
+    render(<MyAppsPage />)
+    const drawer = await openDetailFirstApp()
+    // rc-motion 关闭动画在 jsdom 不收敛（抽屉不挂 -leave 到 section 节点），
+    // 沿 RulesPage 的行为断言：onClose 复位状态，重开触发重新拉取。
+    await user.click(within(drawer).getByRole('button', { name: 'Close' }))
+    const buttons = await screen.findAllByRole('button', { name: '详情' })
+    await user.click(buttons[0])
+    await waitFor(() => expect(apiMocks.getMyApp).toHaveBeenCalledTimes(2))
+  })
+
+  it('reports a permission failure on the stats list', async () => {
+    apiMocks.getMyApps.mockRejectedValue({ response: { status: 403, data: { message: 'permission denied' } } })
+    render(<MyAppsPage />)
+    expect(await screen.findByText('permission denied')).toBeInTheDocument()
   })
 
   it('renders an empty list when the response omits the apps field', async () => {
@@ -205,6 +276,14 @@ describe('MyAppsPage', () => {
     await waitFor(() => expect(apiMocks.getMyApp).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(apiMocks.getMyApps).toHaveBeenCalledTimes(2))
     expect(within(drawer).getByText('her_sk_new0••••')).toBeInTheDocument()
+
+    // 剪贴板失败：提示手动复制；默认 Cancel 键同样能关掉明文弹窗。
+    stubClipboard(() => Promise.reject(new Error('denied')))
+    await user.click(screen.getByRole('button', { name: /复\s*制/ }))
+    expect(await screen.findByText('复制失败，请手动选择复制')).toBeInTheDocument()
+    const keyDialog = screen.getByDisplayValue('her_sk_rotated9999').closest('[role="dialog"]') as HTMLElement
+    await user.click(within(keyDialog).getByRole('button', { name: /cancel/i }))
+    await expectLeaving(keyDialog)
   })
 
   it('revokes an active secret after confirm', async () => {

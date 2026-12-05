@@ -233,5 +233,26 @@ describe('api', () => {
 
     await heraldApi.getApps()
     expect(seen!.url).toBe('/apps')
+
+    // Console 我的应用（APP-M4-04/02）：owner 隔离脸 + 统计窗口参数。
+    await heraldApi.getMyApps({ stats_window: '24h' })
+    expect(seen!.url).toBe('/console/apps')
+    expect(seen!.params).toEqual({ stats_window: '24h' })
+
+    await heraldApi.createMyApp({ display_name: '订单服务', owner_username: 'bob' })
+    expect(seen!.url).toBe('/console/apps')
+    expect(seen!.method).toBe('post')
+    expect(seen!.data).toBe(JSON.stringify({ display_name: '订单服务', owner_username: 'bob' }))
+
+    await heraldApi.getMyApp('her_x')
+    expect(seen!.url).toBe('/console/apps/her_x')
+
+    await heraldApi.rotateMyAppSecret('her_x')
+    expect(seen!.url).toBe('/console/apps/her_x/secrets')
+    expect(seen!.method).toBe('post')
+
+    await heraldApi.revokeMyAppSecret('her_x', 'sec_y')
+    expect(seen!.url).toBe('/console/apps/her_x/secrets/sec_y')
+    expect(seen!.method).toBe('delete')
   })
 })

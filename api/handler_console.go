@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cuihairu/herald/core/auth"
 	"github.com/cuihairu/herald/internal/appplatform"
@@ -122,11 +123,105 @@ func (h *Handler) consoleListApps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	// The windowed summary is opt-in (APP-M4-02): without the parameter the
+	// face answers exactly the M1-06 rows, so existing callers are unmoved.
+	winParam := r.URL.Query().Get("stats_window")
+	var (
+		window, bucket time.Duration
+		since, until   time.Time
+	)
+	if winParam != "" {
+		var known bool
+		window, bucket, known = consoleStatsWindowShape(winParam)
+		if !known {
+			h.respondError(w, http.StatusBadRequest, "invalid stats_window: use 24h or 7d")
+			return
+		}
+		since, until = store.AlignStatsWindow(time.Now(), window, bucket, h.statsLoc)
+	}
+
+	views := make([]*consoleAppView, 0, len(apps))
+	for _, app := range apps {
+		view := &consoleAppView{ConsoleApp: app}
+		if winParam != "" {
+			st, err := h.consoleDB.AppDeliveryStats(&store.AppDeliveryStatsQuery{
+				AppID: app.AppID, Since: since, Until: until, Bucket: bucket,
+			})
+			if err != nil {
+				h.respondError(w, http.StatusInternalServerError, "failed to build app stats")
+				return
+			}
+			view.Stats = &consoleAppStats{
+				Total:       st.Total,
+				Delivered:   st.ByStatus["delivered"],
+				Failed:      st.ByStatus["failed"] + st.ByStatus["dead"],
+				SuccessRate: st.SuccessRate,
+			}
+		}
+		views = append(views, view)
+	}
+
+	data := map[string]interface{}{"apps": views, "count": len(views)}
+	if winParam != "" {
+		// The window bounds ride the response so the UI labels the range
+		// from the server's own rendering instead of recomputing it.
+		data["stats_window"] = &consoleStatsWindowMeta{
+			Window: winParam,
+			Since:  since.UTC().Format(time.RFC3339),
+			Until:  until.UTC().Format(time.RFC3339),
+		}
+	}
 	h.respondJSON(w, &Response{
 		Code:    0,
 		Message: "ok",
-		Data:    map[string]interface{}{"apps": apps, "count": len(apps)},
+		Data:    data,
 	})
+}
+
+// consoleStatsWindowShape maps the summary window parameter (APP-M4-02)
+// to its §4 window/bucket pair: 24h aligns to whole hours, 7d to the
+// configured zone's midnight.
+func consoleStatsWindowShape(name string) (window, bucket time.Duration, known bool) {
+	switch name {
+	case "24h":
+		return 24 * time.Hour, time.Hour, true
+	case "7d":
+		return 7 * 24 * time.Hour, 24 * time.Hour, true
+	default:
+		return 0, 0, false
+	}
+}
+
+// consoleAppStats is one app's windowed summary (APP-M4-02): the counts
+// and the terminal-only success rate (§6 — nil when the window holds no
+// terminal rows, JSON null, not 0%).
+type consoleAppStats struct {
+	Total       int      `json:"total"`
+	Delivered   int      `json:"delivered"`
+	Failed      int      `json:"failed"`
+	SuccessRate *float64 `json:"success_rate"`
+}
+
+// consoleAppView pairs the M1-06 list row with its optional windowed
+// summary; the embedded row keeps the original wire shape untouched.
+type consoleAppView struct {
+	*store.ConsoleApp
+	Stats *consoleAppStats `json:"stats,omitempty"`
+}
+
+// consoleStatsWindowMeta echoes the window the summaries were computed
+// over, in RFC3339, so the UI can label the range as the server saw it.
+type consoleStatsWindowMeta struct {
+	Window string `json:"window"`
+	Since  string `json:"since"`
+	Until  string `json:"until"`
+}
+
+// SetStatsLocation resolves the zone the stats windows align to (the
+// digest flip zone per M3-00 拍板 4). Nil keeps the UTC fallback.
+func (h *Handler) SetStatsLocation(loc *time.Location) {
+	h.statsLoc = loc
 }
 
 func (h *Handler) consoleCreateApp(w http.ResponseWriter, r *http.Request) {

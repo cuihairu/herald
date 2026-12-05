@@ -7,19 +7,18 @@ import { PlusOutlined, DeleteOutlined, CopyOutlined, SyncOutlined } from '@ant-d
 import { heraldApi } from '../api'
 import { errMsg, copyText } from './ApiKeysPage'
 
-// 完整 secret 只在创建/轮换成功的弹窗里出现一次，state 里也只留这一份；
-// 关闭即清空，历史凭证永远只有 store 返回的掩码摘要。
-interface PlainSecret {
-  appId: string
-  secret: string
-}
-
+// 完整 secret 只在创建/轮换成功的弹窗里出现一次：state 只存明文串与
+// 所属 app id 两个非空即展示的字段，关闭即清空，历史凭证永远只有 store
+// 返回的掩码摘要。
 export default function MyAppsPage() {
   const [apps, setApps] = useState<any[]>([])
+  // 列表统计的窗口说明（APP-M4-02）：时间范围由后端下发，前端只渲染。
+  const [statsMeta, setStatsMeta] = useState<any>(null)
   const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [plain, setPlain] = useState<PlainSecret | null>(null)
+  const [plainSecret, setPlainSecret] = useState('')
+  const [plainAppId, setPlainAppId] = useState('')
   const [detailId, setDetailId] = useState('')
   const [detail, setDetail] = useState<{ app: any; secrets: any[] } | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -33,8 +32,9 @@ export default function MyAppsPage() {
   async function fetchApps() {
     setLoading(true)
     try {
-      const res: any = await heraldApi.getMyApps()
+      const res: any = await heraldApi.getMyApps({ stats_window: '24h' })
       setApps(res.data.apps || [])
+      setStatsMeta(res.data.stats_window || null)
     } catch (err: any) {
       message.error(errMsg(err, '加载应用列表失败'))
     } finally {
@@ -56,9 +56,9 @@ export default function MyAppsPage() {
   }
 
   // 详情开着时的轮换/吊销要同时刷新抽屉和列表，两处读数都来自同一 store。
-  async function refreshDetail() {
-    if (detailId) await openDetail(detailId)
+  async function refreshDetail(appId: string) {
     await fetchApps()
+    await openDetail(appId)
   }
 
   async function handleCreate() {
@@ -74,7 +74,8 @@ export default function MyAppsPage() {
       if (values.owner_username) body.owner_username = values.owner_username
       const res: any = await heraldApi.createMyApp(body)
       setCreating(false)
-      setPlain({ appId: res.data.info.app_id, secret: res.data.secret })
+      setPlainAppId(res.data.info.app_id)
+      setPlainSecret(res.data.secret)
       await fetchApps()
     } catch (err: any) {
       message.error(errMsg(err, '创建失败'))
@@ -83,30 +84,31 @@ export default function MyAppsPage() {
     }
   }
 
-  async function handleRotate() {
-    if (!detail) return
+  // 轮换/吊销的入参由渲染处绑定（按钮只出现在抽屉已打开的分支里），
+  // 处理函数本身不再读可空 state，也就没有不可达的守卫分支。
+  async function handleRotate(appId: string) {
     try {
-      const res: any = await heraldApi.rotateMyAppSecret(detail.app.app_id)
-      setPlain({ appId: detail.app.app_id, secret: res.data.secret })
-      await refreshDetail()
+      const res: any = await heraldApi.rotateMyAppSecret(appId)
+      setPlainAppId(appId)
+      setPlainSecret(res.data.secret)
+      await refreshDetail(appId)
     } catch (err: any) {
       message.error(errMsg(err, '轮换失败'))
     }
   }
 
-  async function handleRevoke(sid: string) {
-    if (!detail) return
+  async function handleRevoke(appId: string, sid: string) {
     try {
-      await heraldApi.revokeMyAppSecret(detail.app.app_id, sid)
+      await heraldApi.revokeMyAppSecret(appId, sid)
       message.success('已吊销')
-      await refreshDetail()
+      await refreshDetail(appId)
     } catch (err: any) {
       message.error(errMsg(err, '吊销失败'))
     }
   }
 
   async function handleCopy() {
-    if (plain && (await copyText(plain.secret))) {
+    if (await copyText(plainSecret)) {
       message.success('已复制到剪贴板')
     } else {
       message.error('复制失败，请手动选择复制')
@@ -134,6 +136,18 @@ export default function MyAppsPage() {
     {
       title: '凭证', dataIndex: 'active_secrets', key: 'active_secrets',
       render: (n: number) => `${n} 把活跃`,
+    },
+    {
+      title: '近 24 小时', key: 'stats',
+      render: (_: any, row: any) => {
+        const st = row.stats
+        // 空数据是明确状态：窗口内无投递要写出来，而不是静默空白。
+        if (!st || st.total === 0) {
+          return <Typography.Text type="secondary">{st ? '无投递' : '—'}</Typography.Text>
+        }
+        const rate = st.success_rate == null ? '—' : (st.success_rate * 100).toFixed(1) + '%'
+        return `${st.total} 条 · 成功率 ${rate}`
+      },
     },
     {
       title: '创建时间', dataIndex: 'created_at', key: 'created_at',
@@ -166,7 +180,7 @@ export default function MyAppsPage() {
             title="吊销后使用该凭证的调用会立即 401，确认吊销？"
             okText="确认吊销"
             cancelText="取消"
-            onConfirm={() => handleRevoke(s.id)}
+            onConfirm={() => handleRevoke(s.app_id, s.id)}
           >
             <Button size="small" danger icon={<DeleteOutlined />}>吊销</Button>
           </Popconfirm>
@@ -180,6 +194,11 @@ export default function MyAppsPage() {
       <Typography.Paragraph type="secondary">
         集成应用的凭证管理：完整 secret 仅在创建或轮换成功时展示一次，列表与历史只保留掩码摘要。
       </Typography.Paragraph>
+      {statsMeta && (
+        <Typography.Paragraph type="secondary" style={{ marginTop: -8 }}>
+          投递统计窗口（{statsMeta.window}）：{statsMeta.since} ~ {statsMeta.until}，窗口内无投递的行会标注「无投递」。
+        </Typography.Paragraph>
+      )}
       <Button
         type="primary"
         icon={<PlusOutlined />}
@@ -228,20 +247,20 @@ export default function MyAppsPage() {
 
       <Modal
         title="凭证已生成"
-        open={plain !== null}
-        onOk={() => setPlain(null)}
-        onCancel={() => setPlain(null)}
+        open={plainSecret !== ''}
+        onOk={() => setPlainSecret('')}
+        onCancel={() => setPlainSecret('')}
         okText="我已保存"
         destroyOnHidden
       >
         <Alert
           type="warning"
           showIcon
-          message={`完整 secret 仅此一次展示（${plain?.appId ?? ''}），关闭后无法再次查看`}
+          message={`完整 secret 仅此一次展示（${plainAppId}），关闭后无法再次查看`}
           style={{ marginBottom: 12 }}
         />
         <Space.Compact style={{ width: '100%' }}>
-          <Input readOnly value={plain?.secret ?? ''} />
+          <Input readOnly value={plainSecret} />
           <Button icon={<CopyOutlined />} onClick={handleCopy}>复制</Button>
         </Space.Compact>
       </Modal>
@@ -271,7 +290,7 @@ export default function MyAppsPage() {
               <Button
                 size="small"
                 icon={<SyncOutlined />}
-                onClick={handleRotate}
+                onClick={() => handleRotate(detail.app.app_id)}
               >
                 轮换新凭证
               </Button>
