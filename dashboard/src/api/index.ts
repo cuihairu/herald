@@ -77,4 +77,12 @@ export const heraldApi = {
   deleteTemplate: (id: string) => api.delete(`/templates/${id}`) as any,
   // Apps 集成命名空间
   getApps: () => api.get('/apps') as any,
+  // Console 我的应用（owner 隔离，dashboard JWT；APP-M4-04）
+  getMyApps: (params?: any) => api.get('/console/apps', { params }) as any,
+  createMyApp: (data: { display_name: string; owner_username?: string }) =>
+    api.post('/console/apps', data) as any,
+  getMyApp: (id: string) => api.get(`/console/apps/${id}`) as any,
+  rotateMyAppSecret: (id: string) => api.post(`/console/apps/${id}/secrets`) as any,
+  revokeMyAppSecret: (id: string, sid: string) =>
+    api.delete(`/console/apps/${id}/secrets/${sid}`) as any,
 }

@@ -13,6 +13,7 @@ import {
   FileTextOutlined,
   FileDoneOutlined,
   AppstoreOutlined,
+  SolutionOutlined,
   FieldTimeOutlined,
   ReadOutlined,
   KeyOutlined,
@@ -79,6 +80,7 @@ const menuItems = [
     label: '集成 Apps',
     children: [
       { key: '/apps', icon: <AppstoreOutlined />, label: 'Apps' },
+      { key: '/my-apps', icon: <SolutionOutlined />, label: '我的应用' },
     ],
   },
   {
