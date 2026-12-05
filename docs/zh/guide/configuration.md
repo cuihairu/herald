@@ -860,6 +860,36 @@ apps:
 | `tokens[].secret` | string | 是 | 全局不可重复，非空即可（无长度下限） |
 | `tokens[].scopes` | list | 是 | `config` / `trigger` / `query` 三档，互不继承 |
 
+### 应用限速（`app_rate_limit`）
+
+app 面有一个可选的 Redis 配额，默认关闭。开启后，每一个通过鉴权与 scope 校验的请求都会在其 app 对应操作组的桶里扣一个名额，按分钟计数。
+
+```yaml
+app_rate_limit:
+  enabled: true                  # false（默认）表示不限速
+  addr: 127.0.0.1:6379           # 默认 localhost:6379
+  password: ""
+  db: 0
+  defaults:                     # 对每个 app 生效的每分钟配额
+    trigger_rpm: 120
+    query_rpm: 600
+    config_rpm: 120
+  overrides:                    # 按 app 名的单 app 覆盖
+    billing:
+      trigger_rpm: 5
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `enabled` | bool | 否 | `false`（默认）时该面不限速、完全不碰 Redis |
+| `addr` | string | 否 | 默认 `localhost:6379` |
+| `password` | string | 否 | 可写 `$VAR` 引用，与其他 Redis 密码一样展开 |
+| `db` | int | 否 | Redis 逻辑库 |
+| `defaults` | map | 否 | `trigger_rpm` / `query_rpm` / `config_rpm`；缺省落到内置的 120 / 600 / 120 |
+| `overrides` | map | 否 | app 名 → 同三个配额；`0` 表示该组沿用默认值 |
+
+优先级为 `overrides` → `defaults` → 内置值。桶按 app 本身做键，绝不按出示的凭证做键，所以轮换期间两把同时有效的 secret 共用一份额度；`trigger` 由 dispatch 与 events 两条路由共用，`query` 与 `config` 各自独立计数。超限返回 429 并带秒级 `Retry-After`；限流器连不上 Redis 时返回 503，而不是放行。鉴权失败（401）与 scope 不足（403）都不扣配额，错误 secret 无法饿死 app 自己的流量。负配额、无 app 名的覆盖项、未展开的 `$VAR` 密码都在启动时被拒；后端连不上同样拒启动，而不是等到第一条 dispatch 才返回 503。
+
 ## Provider 类型
 
 | 类型 | 说明 | 配置示例 |

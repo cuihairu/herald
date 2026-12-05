@@ -865,6 +865,36 @@ apps:
 | `tokens[].secret` | string | yes | globally unique, merely non-empty (no length floor) |
 | `tokens[].scopes` | list | yes | the three tiers `config` / `trigger` / `query`, with no inheritance |
 
+### App rate limiting (`app_rate_limit`)
+
+The app face has an optional Redis quota, off by default. Enabled, every request that passes authentication and scope checks spends one slot of its app's bucket for that operation group, counted per minute.
+
+```yaml
+app_rate_limit:
+  enabled: true                  # false (the default) leaves the face unthrottled
+  addr: 127.0.0.1:6379           # defaults to localhost:6379
+  password: ""
+  db: 0
+  defaults:                     # per-minute quotas applied to every app
+    trigger_rpm: 120
+    query_rpm: 600
+    config_rpm: 120
+  overrides:                    # per-app quotas, keyed by app name
+    billing:
+      trigger_rpm: 5
+```
+
+| Field | Type | Required | Notes |
+|------|------|------|------|
+| `enabled` | bool | no | `false` (default) keeps the face unthrottled and off Redis entirely |
+| `addr` | string | no | defaults to `localhost:6379` |
+| `password` | string | no | may carry a `$VAR` reference, expanded like the other Redis passwords |
+| `db` | int | no | Redis logical database |
+| `defaults` | map | no | `trigger_rpm` / `query_rpm` / `config_rpm`; a missing value falls back to the built-in 120 / 600 / 120 |
+| `overrides` | map | no | app name → the same three quotas; a `0` keeps the default for that group |
+
+Precedence is `overrides` → `defaults` → built-in. The bucket is keyed by the app alone, never by the presented credential, so the two live secrets during a rotation spend one shared budget; `trigger` is shared by both trigger routes (dispatch and events), while `query` and `config` count independently. Denied requests answer 429 with `Retry-After` in seconds; a limiter that cannot reach Redis answers 503 instead of allowing the request. Failures of authentication (401) or scope (403) spend nothing, so a wrong secret cannot starve an app's own traffic. A negative quota, a nameless override entry, or an unresolved `$VAR` password is refused at startup, and so is a backend that will not connect (heraldd refuses to start rather than answer 503 on the first dispatch).
+
 ## Provider types
 
 | Type | Notes | Configuration example |

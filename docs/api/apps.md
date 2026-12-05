@@ -9,7 +9,7 @@
 - **403**: valid credentials but insufficient scope: `{"code":403,"message":"token lacks trigger scope"}`. There are three scope tiers, `config | trigger | query`, with no inheritance: config does **not** imply query.
 - **Request body limit is 1 MiB**; anything larger is treated as an invalid request.
 - **Envelope**: on success `{"code":0,"message":"...","data":{...}}`; on error `code` equals the HTTP status code and the `data` key is absent entirely. All errors on the app surface (including 405) are JSON envelopes.
-- **Rate limiting**: there is no per-client rate limiting at the HTTP layer; the delivery layer has per-channel token buckets (`providers.<name>.rate_limit`), invisible to the trigger endpoints.
+- **Rate limiting**: optional and opt-in per deployment (`app_rate_limit`, see the [configuration reference](/guide/configuration#app-rate-limiting-app_rate_limit)). Enabled, it counts requests in Redis per app and operation group — `trigger` (dispatch and event routes share one bucket), `query` and `config` independently — so a second rotated secret of the same app spends the same budget as the first. Denied requests get **429** with `Retry-After` in seconds; a limiter backend that cannot answer gets **503** rather than a guessed allow. Failures of authentication (401) and of scope (403) never spend quota. Disabled, the delivery-layer per-channel token buckets (`providers.<name>.rate_limit`) remain the only throttling.
 
 The demo credentials in the response examples match the [Integration Guide](/guide/integration#seed-app).
 
@@ -272,5 +272,7 @@ In the specification, `servers.url` holds your deployment address; the security 
 | 405 | Method not supported by the endpoint (every endpoint has an explicit check — the four policy families accept only PUT, dispatch/events only POST, show/policies/deliveries/audit only GET) | `method not allowed` |
 | 409 | Same category name with a different default urgency | `category already registered with a different default urgency` |
 | 422 | Field validation failure (unregistered category / invalid severity / invalid urgency / invalid relation_type / template render failure / bad policy value) | `severity must be critical/warning/info` |
+| 429 | The app's quota for that operation group is spent for this minute (requires `app_rate_limit`) | `app rate limit exceeded for trigger operations` |
+| 503 | The rate-limit backend cannot answer (requires `app_rate_limit`; the request is refused, never allowed) | `rate limiter unavailable` |
 
 Every trigger and query success path returns 200; `suppressed`, `refused`, and `failed` are all fields of the acceptance result, not HTTP errors.

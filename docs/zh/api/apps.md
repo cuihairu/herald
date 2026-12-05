@@ -9,7 +9,7 @@
 - **403**：凭据有效但 scope 不够：`{"code":403,"message":"token lacks trigger scope"}`。scope 三档 `config | trigger | query`，互不继承：config **不隐含** query。
 - **请求体上限 1 MiB**，超出按非法请求处理。
 - **信封**：成功 `{"code":0,"message":"...","data":{...}}`；错误 `code` 等于 HTTP 状态码、`data` 键整体缺席。app 面的所有错误（含 405）都是 JSON 信封。
-- **限流**：HTTP 层无每客户端限流；投递层有按渠道的令牌桶（`providers.<name>.rate_limit`），对触发接口无感。
+- **限流**：可选、按部署开启（`app_rate_limit`，见[配置参考](/guide/configuration)）。开启后在 Redis 里按 app + 操作组计数——`trigger`（dispatch 与 event 两条路由共用一个桶）、`query`、`config` 各自独立——同一 app 轮换出的第二把 secret 与第一把共用同一份额度。超限返回 **429** 并带 `Retry-After`（秒）；限流后端答不上来返回 **503**，而不是放行。鉴权失败（401）与 scope 不足（403）都不扣配额。关闭时，投递层按渠道的令牌桶（`providers.<name>.rate_limit`）是唯一节流。
 
 响应示例里的演示凭证与[接入指南](/guide/integration#seed-app)一致。
 
