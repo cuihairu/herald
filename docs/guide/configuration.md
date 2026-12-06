@@ -943,6 +943,7 @@ Precedence is `overrides` → `defaults` → built-in. The bucket is keyed by th
 | `bark` | Bark push to your own iPhone (via bark-server) | `type: bark` |
 | `jpush` | JPush (Android/iOS/HarmonyOS) | `type: jpush` |
 | `getui` | Getui (Android/iOS/HarmonyOS) | `type: getui` |
+| `hmspush` | Huawei Push Kit (HarmonyOS/Android) | `type: hmspush` |
 | `wechat` | WeChat personal push | `type: wechat` |
 | `wechatmp` | WeChat official account template message | `type: wechatmp` |
 | `worker` | Remote worker local placeholder (forwards to a worker node) | `type: worker` |

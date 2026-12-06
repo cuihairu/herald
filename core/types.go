@@ -196,6 +196,7 @@ var SensitiveFields = map[string]bool{
 	"access_key_secret": true, "app_secret": true, "bot_token": true,
 	"sign_secret": true, "private_key": true, "cert_pem": true,
 	"master_secret": true, "device_key": true,
+	"client_secret": true,
 }
 
 // MaskConfig masks sensitive fields in a config map

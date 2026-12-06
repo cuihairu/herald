@@ -12,6 +12,7 @@ func TestMaskConfig(t *testing.T) {
 		"app_secret":        "as",
 		"bot_token":         "bt",
 		"sign_secret":       "ss",
+		"client_secret":     "cs",
 		"endpoint":          "https://example.com",
 		"timeout":           30,
 		"nested":            map[string]interface{}{"secret": "inner"},
@@ -20,7 +21,7 @@ func TestMaskConfig(t *testing.T) {
 	masked := MaskConfig(config)
 
 	for _, key := range []string{"token", "secret", "password", "secret_key",
-		"access_key_secret", "app_secret", "bot_token", "sign_secret"} {
+		"access_key_secret", "app_secret", "bot_token", "sign_secret", "client_secret"} {
 		if got := masked[key]; got != "******" {
 			t.Errorf("masked[%q] = %v, want %q", key, got, "******")
 		}

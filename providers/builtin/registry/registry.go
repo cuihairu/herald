@@ -12,6 +12,7 @@ import (
 	"github.com/cuihairu/herald/providers/builtin/fcm"
 	"github.com/cuihairu/herald/providers/builtin/feishu"
 	"github.com/cuihairu/herald/providers/builtin/getui"
+	"github.com/cuihairu/herald/providers/builtin/hmspush"
 	"github.com/cuihairu/herald/providers/builtin/jpush"
 	"github.com/cuihairu/herald/providers/builtin/log"
 	"github.com/cuihairu/herald/providers/builtin/neteasesms"
@@ -43,6 +44,7 @@ func RegisterBuiltinProviders(manager *runtime.Manager) {
 	manager.RegisterFactory(&apns.Factory{})
 	manager.RegisterFactory(&jpush.Factory{})
 	manager.RegisterFactory(&getui.Factory{})
+	manager.RegisterFactory(&hmspush.Factory{})
 	manager.RegisterFactory(&wechat.Factory{})
 	manager.RegisterFactory(&wechatmp.Factory{})
 	manager.RegisterFactory(&worker.Factory{})
