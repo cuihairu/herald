@@ -80,6 +80,21 @@
 
 - `github.com/cuihairu/herald/core/websocket/server.go:464` — `state.conn.SetWriteDeadline` 的失败分支。gorilla v1.5.3 的 `SetWriteDeadline` 是纯字段赋值 `c.writeDeadline = t; return nil`，**任何**输入下都不返回错误（与 `SetReadDeadline` 不同，后者才转发给 `net.Conn`）。这一行是恒 nil，不需要任何测试；真实的发送失败在紧随其后的 `WriteMessage` 里报出，那里已有实测覆盖。（行号 2026-11-02 随 `8bcb8db` 在 `handleWebSocket` 加 `SetReadLimit` 下移 12 行自 370 更正 382，同日后随 worker-auth/停机闸门 SEC 批次（955e11b、3b0696f、55d690b、566a704）再加 59 行，更正为 441，同日随 register ack 移出 hub 锁的重构再下移 13 行，更正为 454；2026-11-04 照 go1.26.6 profile 再自 :454 更正为 :464——块随后续 websocket 批次（ack 序列化 hunk 等）整体下移 10 行，登记时仅凭就地注释被计为 annotated，`--gate` 下不参与豁免才暴露。）
 
+## internal/store/devices.go
+
+> APP-M7-01 设备表（契约拍板 4）。错误臂分三类：sqlite 驱动恒不失败的（RowsAffected 纯读 changes()）、熵源失败（crypto/rand）与并发首注册竞态（INSERT 唯一冲突重试，单进程测试无法确定性构造交错）。扫描错误翻译臂（ErrNoRows→ErrNotFound、其他错误透传）已由 `TestScanDeviceErrorArms` 以桩实测，不在账。
+
+- `github.com/cuihairu/herald/internal/store/devices.go:73` — UpsertDevice 更新臂 `res.RowsAffected()` 失败分支。sqlite 驱动的 RowsAffected 是纯 `changes()` 读，连接存活时恒 nil 错误；无注入点。
+- `github.com/cuihairu/herald/internal/store/devices.go:80` — `randomToken(16)` 失败分支。crypto/rand 读 /dev/urandom 失败是系统级故障（熵源不可用），单测无注入点。
+- `github.com/cuihairu/herald/internal/store/devices.go:87` — 设备 INSERT 错误条件块。仅当 INSERT 报错才求值：唯一冲突（并发首注册）或驱动故障；单线程测试里 INSERT 恒成功（7 次实测非零）。
+- `github.com/cuihairu/herald/internal/store/devices.go:88` — `isUniqueViolation` 命中转重试的 continue 臂。到达条件：两个进程/请求对同一 push_token 并发首注册，本请求的 INSERT 恰落进对方提交之后——单进程测试无法确定性构造该交错（本表路径无 scriptDB 类驱动故障注入器）；重试语义由循环结构保证（attempt 0..1）。
+- `github.com/cuihairu/herald/internal/store/devices.go:91` — INSERT 非 Unique 违约的错误返回臂。存储级故障（锁/连接失效）经驱动到达；同类故障语义已由 api 面 `TestMobileStorageFaultsAre500`（DROP TABLE）在 handler 层实测 500，store 层仅是错误包装传播点。
+- `github.com/cuihairu/herald/internal/store/devices.go:95` — 两次 attempt 均撞唯一冲突后的耗尽返回。需同一 token 在两次 INSERT 之间被并发注册两次——比 :88 更深一层的调度窗口，确定性构造不可行；循环界保证了不会无限重试。
+- `github.com/cuihairu/herald/internal/store/devices.go:103` — `deviceByToken` 重读失败分支。重读发生在同一调用刚写/刚命中之后，行变不可读需两次语句间并发删除的调度窗口（同 handler_console.go:432 类）；happy 臂 12 次实测非零。
+- `github.com/cuihairu/herald/internal/store/devices.go:122` — ListDevicesByUser 扫描循环内 `scanDevice` 失败臂。行来自刚成功的 SELECT，行级损坏需驱动故障注入；错误翻译语义已由 `TestScanDeviceErrorArms` 桩实测。
+- `github.com/cuihairu/herald/internal/store/devices.go:139` — DeleteDevice 的 `RowsAffected` 失败分支。同 :73，sqlite 驱动纯读恒不失败。
+- `github.com/cuihairu/herald/internal/store/devices.go:154` — MarkDeviceInvalid 的 UPDATE 失败臂。未知 token 是 0 行命中的成功（`TestMarkDeviceInvalidUnknownToken` 已测），只有驱动级故障能到达本分支；存储故障在 api 面已实测（DROP TABLE→500）。
+
 ## apps-sdk/go/example/main.go
 
 - `github.com/cuihairu/herald/apps-sdk/go/example/main.go:36` — `if err := run(ctx, loadDemoConfig()); err != nil` 失败分支块（`fmt.Fprintln` + `os.Exit(1)`），同上：exit 路径跳过 GOCOVERDIR 转储。失败语义已由 `run()` 层的 `TestRunRefusesWithoutToken` / `TestRunStepFailures` 覆盖。行号 2026-10-10 随 apps-sdk 可运行示例批次（第四个门禁入口）登记。

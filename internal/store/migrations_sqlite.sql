@@ -121,3 +121,21 @@ CREATE TABLE IF NOT EXISTS app_briefs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_app_briefs_until ON app_briefs(window_until);
+
+-- §8 移动端设备表（APP-M7-01）：one row per push_token; the token
+-- uniqueness IS the rebind — a token re-registering under another user
+-- moves the row (the latest login owns the device's pushes).
+CREATE TABLE IF NOT EXISTS user_devices (
+	id           TEXT PRIMARY KEY,
+	user_id      TEXT NOT NULL,
+	platform     TEXT NOT NULL,
+	push_token   TEXT NOT NULL,
+	environment  TEXT NOT NULL DEFAULT 'production',
+	app_version  TEXT,
+	status       TEXT NOT NULL DEFAULT 'active',
+	created_at   INTEGER NOT NULL,
+	last_seen_at INTEGER NOT NULL,
+	UNIQUE (push_token)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(user_id);

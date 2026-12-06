@@ -698,6 +698,7 @@ func assembleServe(cfg *config.Config) (*serveDeps, error) {
 		Auth:                a,
 		Keys:                credStore,
 		Console:             credStore,
+		Mobile:              credStore,
 		StatsLocation:       digestLoc,
 		BriefLocation:       deps.briefLoc,
 		TemplateManager:     templateMgr,

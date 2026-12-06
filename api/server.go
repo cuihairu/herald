@@ -116,6 +116,9 @@ type Config struct {
 	// loader consumes at startup (serve.go), so a console-created app
 	// authenticates from the next process start on.
 	Console *store.DB
+	// Mobile wires the same credential store behind the §8 device faces
+	// (APP-M7-01, /api/v1/mobile/*). nil keeps those endpoints 503.
+	Mobile *store.DB
 	// StatsLocation is the zone the console stats windows align to (the
 	// digest flip zone, M3-00 拍板 4; APP-M4-02). nil falls back to UTC.
 	StatsLocation *time.Location
@@ -254,6 +257,9 @@ func NewServer(config *Config) *Server {
 		// replica that double-sends.
 		notificationSvc.SetBriefLedger(config.Console)
 	}
+	if config.Mobile != nil {
+		handler.SetMobileStore(config.Mobile)
+	}
 	handler.SetStatsLocation(config.StatsLocation)
 	handler.SetBriefLocation(config.BriefLocation)
 	// The store→registry mirror (APP-M1-08) built here and wired onto the
@@ -375,6 +381,14 @@ func NewServer(config *Config) *Server {
 	// approval — global management, admin-only.
 	mux.HandleFunc("GET /api/v1/console/users", s.withAdmin(s.handler.HandleConsoleUsers))
 	mux.HandleFunc("POST /api/v1/console/users/{username}/approve", s.withAdmin(s.handler.HandleConsoleUserApprove))
+
+	// §8 mobile device faces (APP-M7-01, contract
+	// docs/design/mobile-push-contract.md): user-JWT clients register,
+	// list and unbind their push devices. Unqualified methods — the
+	// handlers own their 405.
+	mux.HandleFunc("/api/v1/mobile/register-device", s.withAuth(s.handler.HandleMobileRegisterDevice))
+	mux.HandleFunc("/api/v1/mobile/devices", s.withAuth(s.handler.HandleMobileDevices))
+	mux.HandleFunc("/api/v1/mobile/devices/{id}", s.withAuth(s.handler.HandleMobileDeviceByID))
 
 	// Protected endpoints
 	mux.HandleFunc("/api/v1/notify", s.withAuth(s.handleNotify))

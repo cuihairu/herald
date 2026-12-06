@@ -40,6 +40,9 @@ type Handler struct {
 	rostersManager   *roster.Manager
 	keysDB           *store.DB
 	consoleDB        *store.DB
+	// mobileDB is the device table behind the §8 mobile faces (APP-M7-01);
+	// nil keeps them answering 503.
+	mobileDB *store.DB
 	// statsLoc is the zone the console stats windows align to (the digest
 	// flip zone per M3-00 拍板 4); nil falls back to UTC (APP-M4-02).
 	statsLoc *time.Location
