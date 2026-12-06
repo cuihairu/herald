@@ -259,6 +259,12 @@ func NewServer(config *Config) *Server {
 	}
 	if config.Mobile != nil {
 		handler.SetMobileStore(config.Mobile)
+		// The same device table feeds the delivery fan-out (APP-M7-03):
+		// user references expand with the registered devices, routed by
+		// platform onto the enabled push providers.
+		if config.Runtime != nil {
+			notificationSvc.SetDeviceSource(&registeredDevices{db: config.Mobile, runtime: config.Runtime})
+		}
 	}
 	handler.SetStatsLocation(config.StatsLocation)
 	handler.SetBriefLocation(config.BriefLocation)
@@ -389,6 +395,7 @@ func NewServer(config *Config) *Server {
 	mux.HandleFunc("/api/v1/mobile/register-device", s.withAuth(s.handler.HandleMobileRegisterDevice))
 	mux.HandleFunc("/api/v1/mobile/devices", s.withAuth(s.handler.HandleMobileDevices))
 	mux.HandleFunc("/api/v1/mobile/devices/{id}", s.withAuth(s.handler.HandleMobileDeviceByID))
+	mux.HandleFunc("/api/v1/mobile/notifications", s.withAuth(s.handler.HandleMobileNotifications))
 
 	// Protected endpoints
 	mux.HandleFunc("/api/v1/notify", s.withAuth(s.handleNotify))

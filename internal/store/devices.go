@@ -38,12 +38,15 @@ func ValidEnvironment(e string) bool {
 	return e == EnvDevelopment || e == EnvProduction
 }
 
-// UserDevice is one registered client device. UserID is the JWT user the
-// push belongs to; PushToken is unique across the table and moving it to
-// another user is the rebind.
+// UserDevice is one registered client device. Username is the JWT user
+// the push belongs to — the audience-system axis (user:<name> refs,
+// brief owner binding), the only identity that spans both auth worlds
+// (config admins have generated ids, store users have users-table ids).
+// PushToken is unique across the table and moving it to another user is
+// the rebind.
 type UserDevice struct {
 	ID          string `json:"id"`
-	UserID      string `json:"user_id"`
+	Username    string `json:"username"`
 	Platform    string `json:"platform"`
 	PushToken   string `json:"push_token"`
 	Environment string `json:"environment"`
@@ -59,14 +62,14 @@ type UserDevice struct {
 // invalid row revives (the platform re-issued it). A fresh token inserts
 // with a minted id; a concurrent insert of the same token races on the
 // uniqueness and retries the update once.
-func (db *DB) UpsertDevice(userID, platform, token, environment, appVersion string) (*UserDevice, error) {
+func (db *DB) UpsertDevice(username, platform, token, environment, appVersion string) (*UserDevice, error) {
 	now := time.Now().Unix()
 	for attempt := 0; attempt < 2; attempt++ {
 		res, err := db.exec(`UPDATE user_devices
-			SET user_id = ?, platform = ?, environment = ?, app_version = ?,
+			SET username = ?, platform = ?, environment = ?, app_version = ?,
 			    status = ?, last_seen_at = ?
 			WHERE push_token = ?`,
-			userID, platform, environment, appVersion, DeviceStatusActive, now, token)
+			username, platform, environment, appVersion, DeviceStatusActive, now, token)
 		if err != nil {
 			return nil, fmt.Errorf("store: upsert device: %w", err)
 		}
@@ -81,9 +84,9 @@ func (db *DB) UpsertDevice(userID, platform, token, environment, appVersion stri
 			return nil, err
 		}
 		if _, err := db.exec(`INSERT INTO user_devices
-			(id, user_id, platform, push_token, environment, app_version, status, created_at, last_seen_at)
+			(id, username, platform, push_token, environment, app_version, status, created_at, last_seen_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			"dev_"+id, userID, platform, token, environment, appVersion,
+			"dev_"+id, username, platform, token, environment, appVersion,
 			DeviceStatusActive, now, now); err != nil {
 			if isUniqueViolation(err) {
 				continue // concurrent first register: retry as an update
@@ -97,7 +100,7 @@ func (db *DB) UpsertDevice(userID, platform, token, environment, appVersion stri
 
 // deviceByToken loads the row the upsert just wrote.
 func (db *DB) deviceByToken(token string) (*UserDevice, error) {
-	d, err := scanDevice(db.queryRow(`SELECT id, user_id, platform, push_token,
+	d, err := scanDevice(db.queryRow(`SELECT id, username, platform, push_token,
 		environment, app_version, status, created_at, last_seen_at
 		FROM user_devices WHERE push_token = ?`, token))
 	if err != nil {
@@ -108,10 +111,10 @@ func (db *DB) deviceByToken(token string) (*UserDevice, error) {
 
 // ListDevicesByUser returns the user's devices, newest first, invalid
 // rows included — the owner diagnoses a dead device from the status.
-func (db *DB) ListDevicesByUser(userID string) ([]UserDevice, error) {
-	rows, err := db.query(`SELECT id, user_id, platform, push_token,
+func (db *DB) ListDevicesByUser(username string) ([]UserDevice, error) {
+	rows, err := db.query(`SELECT id, username, platform, push_token,
 		environment, app_version, status, created_at, last_seen_at
-		FROM user_devices WHERE user_id = ? ORDER BY created_at DESC, id`, userID)
+		FROM user_devices WHERE username = ? ORDER BY created_at DESC, id`, username)
 	if err != nil {
 		return nil, fmt.Errorf("store: list devices: %w", err)
 	}
@@ -128,10 +131,10 @@ func (db *DB) ListDevicesByUser(userID string) ([]UserDevice, error) {
 }
 
 // DeleteDevice unbinds one device on logout. ErrNotFound when the id is
-// unknown or belongs to another user — the owner gate is the user_id
+// unknown or belongs to another user — the owner gate is the username
 // predicate, mirroring the console faces.
-func (db *DB) DeleteDevice(userID, id string) error {
-	res, err := db.exec(`DELETE FROM user_devices WHERE id = ? AND user_id = ?`, id, userID)
+func (db *DB) DeleteDevice(username, id string) error {
+	res, err := db.exec(`DELETE FROM user_devices WHERE id = ? AND username = ?`, id, username)
 	if err != nil {
 		return fmt.Errorf("store: delete device: %w", err)
 	}
@@ -164,7 +167,7 @@ func scanDevice(row interface{ Scan(...any) error }) (*UserDevice, error) {
 		appVersion, status         sql.NullString
 		createdAt, lastSeenAt      int64
 	)
-	if err := row.Scan(&d.ID, &d.UserID, &d.Platform, &d.PushToken,
+	if err := row.Scan(&d.ID, &d.Username, &d.Platform, &d.PushToken,
 		&d.Environment, &appVersion, &status, &createdAt, &lastSeenAt); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrNotFound

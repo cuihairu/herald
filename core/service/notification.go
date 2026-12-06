@@ -116,6 +116,10 @@ type NotificationService struct {
 	groups      GroupResolver
 	users       UserResolver
 	channels    ChannelResolver
+	// devices is the APP-M7-03 registered-device resolver: user references
+	// expand with the JWT-registered push devices on top of the config
+	// recipients. nil keeps expansion config-only.
+	devices DeviceSource
 	// surfaces is the 联系面 registry for the §13.3 dispatch face: a
 	// dispatch resolves candidates from the audience's active surfaces
 	// first, falling back to reference expansion for zero-surface

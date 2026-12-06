@@ -7,8 +7,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cuihairu/herald/core"
+	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/auth"
+	"github.com/cuihairu/herald/core/runtime"
+	"github.com/cuihairu/herald/internal/store"
 )
 
 // §8 设备面（APP-M7-01，契约 docs/design/mobile-push-contract.md）：三个
@@ -16,7 +21,7 @@ import (
 // 405 与 nil-store 503；env 腿不经此文件（登录面 M2 已有真 JWT 腿）。
 
 func mobileJWT(userID string) context.Context {
-	return auth.WithIdentity(context.Background(), &auth.Identity{UserID: userID, Username: "u_" + userID, Role: auth.RoleUser})
+	return auth.WithIdentity(context.Background(), &auth.Identity{UserID: "id_" + userID, Username: userID, Role: auth.RoleUser})
 }
 
 func mobileDo(t *testing.T, h *Handler, method, path, body string, ctx context.Context) *httptest.ResponseRecorder {
@@ -36,6 +41,8 @@ func mobileDo(t *testing.T, h *Handler, method, path, body string, ctx context.C
 		h.HandleMobileRegisterDevice(w, req)
 	case "/api/v1/mobile/devices":
 		h.HandleMobileDevices(w, req)
+	case "/api/v1/mobile/notifications":
+		h.HandleMobileNotifications(w, req)
 	default:
 		req.SetPathValue("id", strings.TrimPrefix(path, "/api/v1/mobile/devices/"))
 		h.HandleMobileDeviceByID(w, req)
@@ -54,7 +61,7 @@ func TestMobileRegisterDeviceLifecycle(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("register: %d (%s)", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), `"user_id":"usr_a"`) ||
+	if !strings.Contains(w.Body.String(), `"username":"usr_a"`) ||
 		!strings.Contains(w.Body.String(), `"environment":"production"`) ||
 		!strings.Contains(w.Body.String(), `"status":"active"`) {
 		t.Fatalf("register body: %s", w.Body.String())
@@ -69,14 +76,14 @@ func TestMobileRegisterDeviceLifecycle(t *testing.T) {
 	// owns the device's pushes), and the response says so.
 	w = mobileDo(t, h, http.MethodPost, "/api/v1/mobile/register-device",
 		`{"platform":"android","push_token":"tok-1"}`, mobileJWT("usr_b"))
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"user_id":"usr_b"`) {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"username":"usr_b"`) {
 		t.Fatalf("rebind: %d (%s)", w.Code, w.Body.String())
 	}
 
 	// The list face shows only the caller's rows.
 	w = mobileDo(t, h, http.MethodGet, "/api/v1/mobile/devices", "", mobileJWT("usr_b"))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "tok-1") ||
-		strings.Contains(w.Body.String(), `"user_id":"usr_a"`) {
+		strings.Contains(w.Body.String(), `"username":"usr_a"`) {
 		t.Fatalf("list usr_b: %d (%s)", w.Code, w.Body.String())
 	}
 	w = mobileDo(t, h, http.MethodGet, "/api/v1/mobile/devices", "", mobileJWT("usr_a"))
@@ -205,3 +212,197 @@ func TestMobileStorageFaultsAre500(t *testing.T) {
 		}
 	}
 }
+
+// APP-M7-03 收件人通知列表：可见集 = username ∪ 所属受众（注册表现算），
+// 行带服务端下发的 deep_link/web_url；异受众行不泄漏，存储故障 500。
+func TestMobileNotificationsFace(t *testing.T) {
+	h, db := newConsoleHandler(t)
+	h.SetMobileStore(db)
+	mgr, err := audience.NewManager(nil,
+		map[string]audience.Audience{"squad-a": {Recipients: []string{"alice"}}},
+		map[string]audience.Recipient{"alice": {Endpoints: []audience.Endpoint{{Type: "feishu", Target: "alice-id"}}}})
+	if err != nil {
+		t.Fatalf("audience manager: %v", err)
+	}
+	h.SetAudiencesManager(mgr)
+	h.SetPublicBaseURL("https://herald.example.com")
+
+	seed := func() {
+		base := time.Unix(1764900000, 0)
+		mk := func(id, aud string, offset time.Duration) *store.AppDelivery {
+			return &store.AppDelivery{ID: id, AppID: "demo", Provider: "fcm", Status: "delivered",
+				Level: "error", AudienceID: aud, Category: "deploy", Source: "app:demo",
+				EventID: "evt-" + id, CreatedAt: base.Add(offset), UpdatedAt: base.Add(offset)}
+		}
+		batch := []*store.AppDelivery{
+			mk("n-own", "alice", -time.Hour),
+			mk("n-squad", "squad-a", -30*time.Minute),
+			mk("n-foreign", "bob", -20*time.Minute),
+		}
+		if err := db.SaveAppDeliveries(batch); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	seed()
+
+	w := mobileDo(t, h, http.MethodGet, "/api/v1/mobile/notifications", "", mobileJWT("alice"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list: %d (%s)", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `"id":"n-squad"`) || !strings.Contains(body, `"id":"n-own"`) {
+		t.Fatalf("own rows missing: %s", body)
+	}
+	if strings.Contains(body, "n-foreign") {
+		t.Fatalf("foreign audience row leaked: %s", body)
+	}
+	// Newest first: squad (30m) before own (1h).
+	if strings.Index(body, "n-squad") > strings.Index(body, "n-own") {
+		t.Fatalf("order must be newest first: %s", body)
+	}
+	// Server-computed jump targets (contract §2).
+	if !strings.Contains(body, `"deep_link":"herald://delivery/n-squad"`) ||
+		!strings.Contains(body, `"web_url":"https://herald.example.com/my-apps/demo"`) {
+		t.Fatalf("jump targets: %s", body)
+	}
+
+	// A user in no audience sees only their direct rows — here, none.
+	w = mobileDo(t, h, http.MethodGet, "/api/v1/mobile/notifications", "", mobileJWT("carol"))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"notifications":[]`) {
+		t.Fatalf("no-audience user: %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestMobileNotificationsArms(t *testing.T) {
+	h, db := newConsoleHandler(t)
+	h.SetMobileStore(db)
+
+	// Method arm the mux would otherwise eat.
+	if w := mobileDo(t, h, http.MethodPost, "/api/v1/mobile/notifications", `{}`, mobileJWT("alice")); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST notifications: %d", w.Code)
+	}
+	// Identity arms on the list face.
+	if w := mobileDo(t, h, http.MethodGet, "/api/v1/mobile/notifications", "", nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil identity: %d", w.Code)
+	}
+	if w := mobileDo(t, h, http.MethodGet, "/api/v1/mobile/notifications", "",
+		auth.WithIdentity(context.Background(), &auth.Identity{Role: auth.RoleAdmin})); w.Code != http.StatusForbidden {
+		t.Fatalf("api-key identity: %d", w.Code)
+	}
+	// Store-less handler: 503.
+	bare := NewHandler(nil, nil, nil)
+	if w := mobileDo(t, bare, http.MethodGet, "/api/v1/mobile/notifications", "", mobileJWT("alice")); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("bare list: %d", w.Code)
+	}
+}
+
+// APP-M7-03 存储故障：通知列表读失败是 500，不是静默空表（坑 13 idiom：
+// fault 落在目标查询上）。
+func TestMobileNotificationsFaultIs500(t *testing.T) {
+	h, db, dbPath := openConsoleFixture(t)
+	h.SetMobileStore(db)
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := raw.Exec(`DROP TABLE app_deliveries`); err != nil {
+		t.Fatalf("drop app_deliveries: %v", err)
+	}
+	_ = raw.Close()
+	w := mobileDo(t, h, http.MethodGet, "/api/v1/mobile/notifications", "", mobileJWT("alice"))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("fault: %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+// APP-M7-03 设备下发适配器：active 设备按平台路由到确定性 provider 实例，
+// invalid 设备与无实例服务的平台跳过，disabled 实例不接流量。
+func TestRegisteredDevicesAdapter(t *testing.T) {
+	// The console fixture (not newConsoleHandler) so the fault leg below
+	// can reach the on-disk sqlite path.
+	_, db, dbPath := openConsoleFixture(t)
+	mgr := runtime.NewManager(10)
+	reg := func(name, typ string, enabled bool) {
+		p := &fakePushProvider{name: name, typ: typ}
+		if err := mgr.RegisterProvider(name, p, enabled); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+	}
+	reg("push-fcm", "fcm", true)
+	reg("push-jpush", "jpush", true)
+	reg("apns-main", "apns", true)
+	reg("apns-off", "apns", false)
+	reg("feishu", "feishu", true)
+
+	seed := func(username, platform, token, status string) {
+		if _, err := db.UpsertDevice(username, platform, token, store.EnvProduction, ""); err != nil {
+			t.Fatalf("register %s: %v", token, err)
+		}
+		if status == store.DeviceStatusInvalid {
+			if err := db.MarkDeviceInvalid(token); err != nil {
+				t.Fatalf("mark %s: %v", token, err)
+			}
+		}
+	}
+	seed("alice", "android", "tok-fcm", store.DeviceStatusActive)
+	seed("alice", "ios", "tok-apns", store.DeviceStatusActive)
+	seed("alice", "android", "tok-dead", store.DeviceStatusInvalid)
+	seed("alice", "harmony", "tok-harmony", store.DeviceStatusActive)
+	seed("bob", "android", "tok-bob", store.DeviceStatusActive)
+
+	src := &registeredDevices{db: db, runtime: mgr}
+	eps := src.DeviceEndpoints("alice")
+	if len(eps) != 2 {
+		t.Fatalf("alice endpoints = %d, want 2 (fcm + apns; invalid and unserved skipped)", len(eps))
+	}
+	got := map[string]string{}
+	for _, ep := range eps {
+		got[ep.Type] = ep.Target
+	}
+	// Android rides the single deterministic fcm instance — the jpush
+	// instance also serves the platform type, but one instance wins so
+	// a token never leaves its push namespace.
+	if got["push-fcm"] != "tok-fcm" {
+		t.Fatalf("android routing: %v", got)
+	}
+	if got["apns-main"] != "tok-apns" {
+		t.Fatalf("ios routing must skip the disabled apns-off: %v", got)
+	}
+	// bob's device never rides alice's fan-out.
+	for _, ep := range eps {
+		if ep.Target == "tok-bob" {
+			t.Fatal("another user's device leaked into alice's fan-out")
+		}
+	}
+	// Unknown user: no devices, no endpoints.
+	if eps := src.DeviceEndpoints("carol"); len(eps) != 0 {
+		t.Fatalf("carol: %v", eps)
+	}
+	// Storage fault degrades to no device endpoints (config-only
+	// fan-out) instead of failing the whole delivery planning.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := raw.Exec(`DROP TABLE user_devices`); err != nil {
+		t.Fatalf("drop user_devices: %v", err)
+	}
+	_ = raw.Close()
+	if eps := src.DeviceEndpoints("alice"); eps != nil {
+		t.Fatalf("broken device table must degrade to nil, got %v", eps)
+	}
+}
+
+// fakePushProvider is the minimal core.Provider the adapter test needs
+// — the manager only reads Name/Type/enabled for routing.
+type fakePushProvider struct {
+	name string
+	typ  string
+}
+
+func (f *fakePushProvider) Deliver(ctx context.Context, task *core.DeliveryTask) error {
+	return nil
+}
+func (f *fakePushProvider) Name() string                  { return f.name }
+func (f *fakePushProvider) Type() string                  { return f.typ }
+func (f *fakePushProvider) Status() *core.ProviderStatus  { return &core.ProviderStatus{Name: f.name} }

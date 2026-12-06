@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"time"
 	"errors"
 	"os"
 	"testing"
@@ -18,7 +19,7 @@ func TestUpsertDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if first.ID == "" || first.UserID != "usr_a" || first.Platform != PlatformAndroid ||
+	if first.ID == "" || first.Username != "usr_a" || first.Platform != PlatformAndroid ||
 		first.Environment != EnvProduction || first.AppVersion != "1.0.0" ||
 		first.Status != DeviceStatusActive {
 		t.Fatalf("fresh row: %+v", first)
@@ -42,7 +43,7 @@ func TestUpsertDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebind: %v", err)
 	}
-	if moved.ID != first.ID || moved.UserID != "usr_b" || moved.Environment != EnvDevelopment {
+	if moved.ID != first.ID || moved.Username != "usr_b" || moved.Environment != EnvDevelopment {
 		t.Fatalf("rebind must take the row over: %+v", moved)
 	}
 
@@ -177,6 +178,52 @@ func TestDeviceVocabGuards(t *testing.T) {
 	}
 }
 
+// APP-M7-03 收件人列表的持久半：audience_id ∈ 可见集过滤，新→旧，
+// 空集恒空表（不在任何受众的用户什么都看不到）。
+func TestListDeliveriesForAudiences(t *testing.T) {
+	db := tempStore(t)
+	defer func() { _ = db.Close() }()
+	base := time.Unix(1764900000, 0)
+	mk := func(id, aud string, age time.Duration) *AppDelivery {
+		return &AppDelivery{ID: id, AppID: "demo", Provider: "fcm", Status: "delivered",
+			Level: "error", AudienceID: aud, Category: "deploy", Source: "app:demo",
+			EventID:   "evt-" + id,
+			CreatedAt: base.Add(age), UpdatedAt: base.Add(age)}
+	}
+	seed := []*AppDelivery{
+		mk("d-own-old", "alice", -3*time.Hour),
+		mk("d-squad", "squad-a", -2*time.Hour),
+		mk("d-foreign", "bob", -time.Hour),
+		mk("d-own-new", "alice", -30*time.Minute),
+	}
+	if err := db.SaveAppDeliveries(seed); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	got, err := db.ListDeliveriesForAudiences([]string{"alice", "squad-a"})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("list = %d rows, want 3 (own two + squad, foreign excluded)", len(got))
+	}
+	// Newest first: the 30-minute-old own row, then the squad row, then
+	// the hour-old own row — bob's newer row never leaks in.
+	want := []string{"d-own-new", "d-squad", "d-own-old"}
+	for i, id := range want {
+		if got[i].ID != id {
+			t.Fatalf("row %d = %s, want %s", i, got[i].ID, id)
+		}
+	}
+
+	// An empty visible set (user in no audience) answers an empty,
+	// non-nil list — the face renders "no notifications", not an error.
+	none, err := db.ListDeliveriesForAudiences(nil)
+	if err != nil || none == nil || len(none) != 0 {
+		t.Fatalf("empty set: %+v, %v", none, err)
+	}
+}
+
 // scanDevice's error translation is contract surface: ErrNoRows means a
 // token the caller thought existed (deviceByToken's reload) and must
 // surface as ErrNotFound, while any other scan fault passes through so
@@ -205,6 +252,17 @@ func TestPostgresDeviceFaces(t *testing.T) {
 	if !postgresReachable(t, dsn) {
 		t.Skipf("postgres unreachable at %s (start deploy/postgres-compose.yml to run this leg)", dsn)
 	}
+	// Same-day DDL change (user_id → username): the shared test database
+	// still carries the old table, and CREATE TABLE IF NOT EXISTS would
+	// keep it — drop first so the migration rebuilds the new shape.
+	raw, err := sql.Open(pgDriver, dsn)
+	if err != nil {
+		t.Fatalf("open raw pg: %v", err)
+	}
+	if _, err := raw.Exec(`DROP TABLE IF EXISTS user_devices CASCADE`); err != nil {
+		t.Fatalf("drop stale device table: %v", err)
+	}
+	_ = raw.Close()
 	pg, err := OpenDialect(DialectPostgres, dsn)
 	if err != nil {
 		t.Fatalf("OpenDialect(postgres): %v", err)
@@ -222,7 +280,7 @@ func TestPostgresDeviceFaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pg rebind: %v", err)
 	}
-	if moved.ID != first.ID || moved.UserID != "usr_b" {
+	if moved.ID != first.ID || moved.Username != "usr_b" {
 		t.Fatalf("pg rebind must take the row over: %+v vs %+v", moved, first)
 	}
 	if err := pg.MarkDeviceInvalid("tok-1"); err != nil {
@@ -247,5 +305,47 @@ func TestPostgresDeviceFaces(t *testing.T) {
 	}
 	if err := pg.DeleteDevice("usr_b", first.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("pg double delete: %v", err)
+	}
+}
+
+// PG 平价：收件人列表的 IN 可见集过滤过占位符改写（?→$n 连续编号），
+// 行序与过滤语义和 sqlite 一致。
+func TestPostgresRecipientDeliveries(t *testing.T) {
+	dsn := os.Getenv(pgTestDSNEnv)
+	if dsn == "" {
+		dsn = pgTestDSNDefault
+	}
+	if !postgresReachable(t, dsn) {
+		t.Skipf("postgres unreachable at %s (start deploy/postgres-compose.yml to run this leg)", dsn)
+	}
+	pg, err := OpenDialect(DialectPostgres, dsn)
+	if err != nil {
+		t.Fatalf("OpenDialect(postgres): %v", err)
+	}
+	defer func() { _ = pg.Close() }()
+	if _, err := pg.sql.Exec(`TRUNCATE TABLE app_deliveries CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	base := time.Unix(1764900000, 0)
+	mk := func(id, aud string) *AppDelivery {
+		return &AppDelivery{ID: id, AppID: "demo", Provider: "fcm", Status: "delivered",
+			Level: "error", AudienceID: aud, Category: "deploy", Source: "app:demo",
+			EventID: "evt-" + id, CreatedAt: base, UpdatedAt: base}
+	}
+	batch := []*AppDelivery{mk("pg-a", "alice"), mk("pg-b", "squad-a"), mk("pg-c", "bob")}
+	// Stagger stamps so the order assertion has a deterministic sample.
+	batch[0].CreatedAt = base.Add(-2 * time.Hour)
+	batch[0].UpdatedAt = batch[0].CreatedAt
+	batch[1].CreatedAt = base.Add(-time.Hour)
+	batch[1].UpdatedAt = batch[1].CreatedAt
+	if err := pg.SaveAppDeliveries(batch); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	got, err := pg.ListDeliveriesForAudiences([]string{"alice", "squad-a"})
+	if err != nil {
+		t.Fatalf("pg list: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != "pg-b" || got[1].ID != "pg-a" {
+		t.Fatalf("pg list: %+v", got)
 	}
 }

@@ -73,10 +73,18 @@ func (s *NotificationService) expandRef(ref string) ([]deliveryTarget, error) {
 		}
 		name := strings.TrimPrefix(ref, audience.UserPrefix)
 		eps, ok := s.users.ExpandUser(name)
-		if !ok {
+		// Registered devices ride the same expansion (APP-M7-03): a user
+		// known only to the device table — never named in the config
+		// recipients — still fans out to their phones; without devices or
+		// config row the reference is genuinely unknown.
+		var deviceEps []audience.Endpoint
+		if s.devices != nil {
+			deviceEps = s.devices.DeviceEndpoints(name)
+		}
+		if !ok && len(deviceEps) == 0 {
 			return nil, fmt.Errorf("unknown user %q", name)
 		}
-		return mergeUserEndpoints(eps), nil
+		return mergeUserEndpoints(append(eps, deviceEps...)), nil
 	}
 	out := make([]deliveryTarget, 0, 1)
 	for _, p := range s.resolveChannel(ref) {

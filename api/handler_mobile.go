@@ -11,7 +11,9 @@ import (
 
 // §8 移动端设备面（APP-M7-01，契约 docs/design/mobile-push-contract.md）：
 // 注册即 upsert、退出解绑、我的设备列表。三个面都要求用户 JWT——设备行
-// 的归属键是 Identity.UserID，API key（无 UserID）与 auth 关闭（无
+// 的归属键是 Identity.Username（受众系统的轴，M7-03 起 fan-out 与列表都
+// 按 username 走；config admin 与 store 用户的双 id 空间不统一，username
+// 是唯一横跨两界的稳定标识），API key（无 username）与 auth 关闭（无
 // identity）都构造不出归属，一律拒绝；移动端是客户端不是集成方，不认
 // app token。
 
@@ -34,17 +36,17 @@ func (h *Handler) SetMobileStore(db *store.DB) {
 
 // mobileUser resolves the JWT user behind the request or reports which
 // contract arm refused: auth disabled has no user system to attribute
-// rows to (503), and an operator credential without a user id (API key)
+// rows to (503), and an operator credential without a username (API key)
 // is not a client login (403).
 func mobileUser(r *http.Request) (string, int, string) {
 	id := auth.IdentityFrom(r)
 	if id == nil {
 		return "", http.StatusServiceUnavailable, "user auth is not enabled"
 	}
-	if id.UserID == "" {
+	if id.Username == "" {
 		return "", http.StatusForbidden, "device faces require user jwt authentication"
 	}
-	return id.UserID, 0, ""
+	return id.Username, 0, ""
 }
 
 // HandleMobileRegisterDevice registers or refreshes one device (POST,
@@ -59,7 +61,7 @@ func (h *Handler) HandleMobileRegisterDevice(w http.ResponseWriter, r *http.Requ
 		h.respondError(w, http.StatusServiceUnavailable, "device store is not configured")
 		return
 	}
-	userID, code, msg := mobileUser(r)
+	username, code, msg := mobileUser(r)
 	if code != 0 {
 		h.respondError(w, code, msg)
 		return
@@ -84,7 +86,7 @@ func (h *Handler) HandleMobileRegisterDevice(w http.ResponseWriter, r *http.Requ
 		h.respondError(w, http.StatusBadRequest, "environment must be development or production")
 		return
 	}
-	device, err := h.mobileDB.UpsertDevice(userID, req.Platform, req.PushToken,
+	device, err := h.mobileDB.UpsertDevice(username, req.Platform, req.PushToken,
 		req.Environment, req.AppVersion)
 	if err != nil {
 		h.respondError(w, http.StatusInternalServerError, "register device failed")
@@ -104,12 +106,12 @@ func (h *Handler) HandleMobileDevices(w http.ResponseWriter, r *http.Request) {
 		h.respondError(w, http.StatusServiceUnavailable, "device store is not configured")
 		return
 	}
-	userID, code, msg := mobileUser(r)
+	username, code, msg := mobileUser(r)
 	if code != 0 {
 		h.respondError(w, code, msg)
 		return
 	}
-	devices, err := h.mobileDB.ListDevicesByUser(userID)
+	devices, err := h.mobileDB.ListDevicesByUser(username)
 	if err != nil {
 		h.respondError(w, http.StatusInternalServerError, "list devices failed")
 		return
@@ -121,7 +123,7 @@ func (h *Handler) HandleMobileDevices(w http.ResponseWriter, r *http.Request) {
 
 // HandleMobileDeviceByID unbinds one device on logout (DELETE). A
 // foreign or unknown id answers 404 without revealing which — the
-// user_id predicate is the owner gate.
+// username predicate is the owner gate.
 func (h *Handler) HandleMobileDeviceByID(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -131,13 +133,13 @@ func (h *Handler) HandleMobileDeviceByID(w http.ResponseWriter, r *http.Request)
 		h.respondError(w, http.StatusServiceUnavailable, "device store is not configured")
 		return
 	}
-	userID, code, msg := mobileUser(r)
+	username, code, msg := mobileUser(r)
 	if code != 0 {
 		h.respondError(w, code, msg)
 		return
 	}
 	id := r.PathValue("id")
-	if err := h.mobileDB.DeleteDevice(userID, id); err != nil {
+	if err := h.mobileDB.DeleteDevice(username, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			h.respondError(w, http.StatusNotFound, "device not found")
 			return
@@ -146,4 +148,92 @@ func (h *Handler) HandleMobileDeviceByID(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	h.respondJSON(w, &Response{Code: 0, Message: "ok"})
+}
+
+// mobileNotification is one recipient-list row: the delivery ledger row
+// with the server-computed jump targets (contract §2 — the client
+// renders, never infers). deep_link is the in-app detail; web_url rides
+// the public base URL to the app's console history and is empty when no
+// base is configured. The ledger row carries no title — that lives in
+// the task payload, not the history table.
+type mobileNotification struct {
+	ID        string `json:"id"`
+	AppID     string `json:"app_id"`
+	Provider  string `json:"provider"`
+	Status    string `json:"status"`
+	Level     string `json:"level,omitempty"`
+	Category  string `json:"category,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+	DeepLink  string `json:"deep_link"`
+	WebURL    string `json:"web_url,omitempty"`
+}
+
+// visibleAudiences computes the recipient-list filter set per request
+// (contract §1): the username itself plus every audience the live
+// registry lists the username in — no cache, so membership changes take
+// effect on the next read.
+func (h *Handler) visibleAudiences(r *http.Request, username string) []string {
+	visible := []string{username}
+	if h.audiencesManager == nil {
+		return visible
+	}
+	entries, err := h.audiencesManager.List(r.Context())
+	if err != nil {
+		return visible
+	}
+	for _, e := range entries {
+		for _, name := range e.Recipients {
+			if name == username {
+				visible = append(visible, e.ID)
+				break
+			}
+		}
+	}
+	return visible
+}
+
+// HandleMobileNotifications lists the caller's recipient notifications
+// (GET): delivery ledger rows whose audience_id names a visible audience
+// — the same rows the push fan-out (and every other channel) writes, so
+// the list needs no side ledger. A store-less or auth-less request is
+// refused like the device faces.
+func (h *Handler) HandleMobileNotifications(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		h.respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if h.mobileDB == nil {
+		h.respondError(w, http.StatusServiceUnavailable, "device store is not configured")
+		return
+	}
+	username, code, msg := mobileUser(r)
+	if code != 0 {
+		h.respondError(w, code, msg)
+		return
+	}
+	deliveries, err := h.mobileDB.ListDeliveriesForAudiences(h.visibleAudiences(r, username))
+	if err != nil {
+		h.respondError(w, http.StatusInternalServerError, "list notifications failed")
+		return
+	}
+	rows := make([]mobileNotification, 0, len(deliveries))
+	for _, d := range deliveries {
+		row := mobileNotification{
+			ID:        d.ID,
+			AppID:     d.AppID,
+			Provider:  d.Provider,
+			Status:    d.Status,
+			Level:     d.Level,
+			Category:  d.Category,
+			CreatedAt: d.CreatedAt.Unix(),
+			DeepLink:  "herald://delivery/" + d.ID,
+		}
+		if h.publicBaseURL != "" {
+			row.WebURL = h.publicBaseURL + "/my-apps/" + d.AppID
+		}
+		rows = append(rows, row)
+	}
+	h.respondJSON(w, &Response{Code: 0, Message: "ok", Data: map[string]interface{}{
+		"notifications": rows,
+	}})
 }

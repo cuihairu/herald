@@ -127,7 +127,7 @@ CREATE INDEX IF NOT EXISTS idx_app_briefs_until ON app_briefs(window_until);
 -- moves the row (the latest login owns the device's pushes).
 CREATE TABLE IF NOT EXISTS user_devices (
 	id           TEXT PRIMARY KEY,
-	user_id      TEXT NOT NULL,
+	username     TEXT NOT NULL,
 	platform     TEXT NOT NULL,
 	push_token   TEXT NOT NULL,
 	environment  TEXT NOT NULL DEFAULT 'production',
@@ -138,4 +138,4 @@ CREATE TABLE IF NOT EXISTS user_devices (
 	UNIQUE (push_token)
 );
 
-CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(username);

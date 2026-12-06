@@ -206,6 +206,42 @@ func (db *DB) ListAppDeliveries(f *AppDeliveryFilter) ([]*AppDelivery, error) {
 	return out, rows.Err()
 }
 
+// ListDeliveriesForAudiences is the recipient notification list's
+// persisted half (APP-M7-03, contract §1): every snapshot whose
+// audience_id names one of the caller's visible audiences — the set is
+// computed per request by the api layer from the live registry, the
+// store just filters. Newest first with the id tiebreak, capped at the
+// same merge bound as ListAppDeliveries. An empty (or nil) set answers
+// an empty list — a user in no audience sees nothing.
+func (db *DB) ListDeliveriesForAudiences(audienceIDs []string) ([]*AppDelivery, error) {
+	if len(audienceIDs) == 0 {
+		return []*AppDelivery{}, nil
+	}
+	args := make([]any, 0, len(audienceIDs)+1)
+	marks := make([]string, 0, len(audienceIDs))
+	for _, id := range audienceIDs {
+		marks = append(marks, "?")
+		args = append(args, id)
+	}
+	args = append(args, appDeliveryMergeCap)
+	rows, err := db.query(appDeliveryColumns+
+		` WHERE audience_id IN (`+strings.Join(marks, ", ")+`)`+
+		` ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: recipient deliveries: %w", err)
+	}
+	defer rows.Close()
+	out := []*AppDelivery{}
+	for rows.Next() {
+		d, err := scanAppDelivery(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
 // ToStore projects a persisted snapshot back onto the state-machine
 // record so the merged read answers one wire shape. The lifecycle fields
 // the history does not persist (max attempts, next retry stamp) come
