@@ -265,11 +265,19 @@ func (p *Provider) buildMessage(task *core.DeliveryTask) *fcmMessage {
 		msg.Message.Notification = &fcmNotification{Title: title, Body: body}
 	}
 
-	if len(task.Payload.Raw) > 0 {
-		data := make(map[string]string, len(task.Payload.Raw))
-		for k, v := range task.Payload.Raw {
-			data[k] = fmt.Sprintf("%v", v)
-		}
+	data := make(map[string]string, len(task.Payload.Raw)+2)
+	for k, v := range task.Payload.Raw {
+		data[k] = fmt.Sprintf("%v", v)
+	}
+	// Contract §2: a push payload is the list row, and the jump target
+	// rides in the data map so the mobile client deep-links on a tap.
+	// Scoped to "app:<name>" sources — operator notifications have no
+	// app_deliveries row to jump to, so they stay untouched.
+	if strings.HasPrefix(task.Source, "app:") {
+		data["id"] = task.ID
+		data["deep_link"] = "herald://delivery/" + task.ID
+	}
+	if len(data) > 0 {
 		msg.Message.Data = data
 	}
 

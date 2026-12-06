@@ -483,6 +483,48 @@ func TestDeliverDataOnlyOmitsNotification(t *testing.T) {
 	}
 }
 
+func TestDeliverStampsAppDeliveryData(t *testing.T) {
+	oauthStub(t)
+	var bodies []fcmMessage
+	p, _, _ := newTestProvider(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
+		var msg fcmMessage
+		_ = json.NewDecoder(r.Body).Decode(&msg)
+		bodies = append(bodies, msg)
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	payload := core.DeliveryPayload{
+		Kind:    core.PayloadContent,
+		Content: &core.RenderedContent{Title: "disk full", Body: "on /dev/sda1", Format: "plain"},
+	}
+	// app: dispatch → delivery identity rides in the data map.
+	err := p.Deliver(context.Background(), &core.DeliveryTask{
+		ID: "task-app-1", Provider: "fcm", Source: "app:ops",
+		Targets: []string{"tok-a"}, Payload: payload,
+	})
+	if err != nil {
+		t.Fatalf("Deliver(app): %v", err)
+	}
+	// Non-app source → no jump target stamped.
+	err = p.Deliver(context.Background(), &core.DeliveryTask{
+		ID: "task-ops-1", Provider: "fcm", Source: "admin",
+		Targets: []string{"tok-b"}, Payload: payload,
+	})
+	if err != nil {
+		t.Fatalf("Deliver(admin): %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("captured %d bodies, want 2", len(bodies))
+	}
+	appData := bodies[0].Message.Data
+	if appData["id"] != "task-app-1" || appData["deep_link"] != "herald://delivery/task-app-1" {
+		t.Errorf("app data = %v, want id + deep_link", appData)
+	}
+	if _, ok := bodies[1].Message.Data["id"]; ok {
+		t.Errorf("admin data = %v, want no id", bodies[1].Message.Data)
+	}
+}
+
 func TestDeliverValidatesTargets(t *testing.T) {
 	oauthStub(t)
 	p, _, _ := newTestProvider(t, http.StatusOK, nil)
