@@ -34,11 +34,8 @@ const (
 const crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 // defaultScopesJSON is the seed app credential scope set (design §2.1:
-// "scopes 沿用现有三值不动"). defaultScopes is its structured twin for
-// the runtime fold; a test pins the two together so they cannot drift.
+// "scopes 沿用现有三值不动").
 const defaultScopesJSON = `["trigger","query","config"]`
-
-var defaultScopes = []string{"trigger", "query", "config"}
 
 // App is the stored view of a registered app.
 type App struct {

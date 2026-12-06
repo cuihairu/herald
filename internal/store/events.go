@@ -62,7 +62,7 @@ func (db *DB) AppEventsByApp(appID string, limit int) ([]*AppEvent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: app events %s: %w", appID, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []*AppEvent
 	for rows.Next() {
 		e, err := scanAppEvent(rows)
@@ -119,7 +119,7 @@ func (db *DB) AppDeliveriesByEvent(appID, eventID string, limit int) ([]*AppDeli
 	if err != nil {
 		return nil, fmt.Errorf("store: app deliveries by event %s/%s: %w", appID, eventID, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []*AppDelivery
 	for rows.Next() {
 		d, err := scanAppDelivery(rows)

@@ -199,7 +199,7 @@ func TestAlignStatsWindow(t *testing.T) {
 	}
 
 	// The exact edge needs no rounding — it is already the next bucket.
-	since, until = AlignStatsWindow(until, 24*time.Hour, time.Hour, time.UTC)
+	_, until = AlignStatsWindow(until, 24*time.Hour, time.Hour, time.UTC)
 	if !until.Equal(time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)) {
 		t.Fatalf("hour edge end: %v", until)
 	}

@@ -437,12 +437,12 @@ func TestAppDeliveriesMergedFace(t *testing.T) {
 	}
 
 	// Filters land on both halves.
-	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?status=failed", "", full)
+	_, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?status=failed", "", full)
 	data = body["data"].(map[string]any)
 	if data["total"].(float64) != 1 {
 		t.Fatalf("status=failed: want the history row, got %v", data["total"])
 	}
-	code, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?audience=bob", "", full)
+	_, body = e.do(t, "GET", "/api/v1/apps/demo-app/deliveries?audience=bob", "", full)
 	data = body["data"].(map[string]any)
 	if data["total"].(float64) != 1 {
 		t.Fatalf("audience=bob: want the history row, got %v", data["total"])
@@ -459,7 +459,7 @@ func TestAppDeliveriesMergedFace(t *testing.T) {
 	if code, _ := e2.do(t, "POST", "/api/v1/apps/demo-app/categories", `{"name":"alerts","default_urgency":"urgent"}`, full); code != 200 {
 		t.Fatalf("category register on the closed-store env: got %d", code)
 	}
-	code, body = e2.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
+	code, _ = e2.do(t, "POST", "/api/v1/apps/demo-app/dispatch",
 		`{"category":"alerts","audiences":["alice"],"event_id":"evt-live-2"}`, trigger)
 	if code != 200 {
 		t.Fatalf("dispatch on the closed-store env: got %d", code)

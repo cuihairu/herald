@@ -18,19 +18,6 @@ import (
 	"github.com/cuihairu/herald/core"
 )
 
-// newTestProvider builds a provider wired to a stub server that serves
-// both legs (OAuth token + messages:send) — the provider derives them
-// from two hosts in production, so the tests rewrite the provider's
-// oauth field onto the same server.
-func newTestProvider(t *testing.T, push func(w http.ResponseWriter, r *http.Request)) (*Provider, *hmsServer) {
-	t.Helper()
-	s := newHmsServer(t, 200, push, nil)
-	p := newProvider(t, nil)
-	p.endpoint = s.URL
-	p.oauth = s.URL + oauthPath
-	return p, s
-}
-
 // oauthPath is the AGC token endpoint path, appended to the stub URL so
 // one httptest server serves both legs.
 const oauthPath = "/oauth2/v3/token"
@@ -56,12 +43,6 @@ func newProvider(t *testing.T, cfg map[string]interface{}) *Provider {
 		t.Fatalf("NewProvider: %v", err)
 	}
 	return p.(*Provider)
-}
-
-// readBody drains and returns a request body for assertions.
-func readBody(r *http.Request) []byte {
-	body, _ := io.ReadAll(r.Body)
-	return body
 }
 
 // hmsServer is the stub for both legs. tokenRespond overrides the token

@@ -194,7 +194,7 @@ func (db *DB) ListAppDeliveries(f *AppDeliveryFilter) ([]*AppDelivery, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: app deliveries list: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []*AppDelivery
 	for rows.Next() {
 		d, err := scanAppDelivery(rows)
@@ -230,7 +230,7 @@ func (db *DB) ListDeliveriesForAudiences(audienceIDs []string) ([]*AppDelivery, 
 	if err != nil {
 		return nil, fmt.Errorf("store: recipient deliveries: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []*AppDelivery{}
 	for rows.Next() {
 		d, err := scanAppDelivery(rows)

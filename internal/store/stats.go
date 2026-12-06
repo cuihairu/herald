@@ -102,7 +102,7 @@ func (db *DB) statsDim(dim string, where string, args []any) (map[string]int, er
 	if err != nil {
 		return nil, fmt.Errorf("store: app stats by %s: %w", dim, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := map[string]int{}
 	for rows.Next() {
 		var key string
@@ -159,7 +159,7 @@ func (db *DB) AppDeliveryStats(q *AppDeliveryStatsQuery) (*AppDeliveryStats, err
 	if err != nil {
 		return nil, fmt.Errorf("store: app stats series: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	buckets := make(map[int64]*AppStatsBucket)
 	for rows.Next() {
 		var idx int64
@@ -230,7 +230,7 @@ func (db *DB) AppDeliveryProviderSeries(q *AppDeliveryStatsQuery) (*AppProviderS
 	if err != nil {
 		return nil, fmt.Errorf("store: app stats series: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	type cell struct{ total, failed int }
 	cells := map[string]map[int64]cell{}
 	for rows.Next() {
@@ -294,7 +294,7 @@ func (db *DB) AppDeliveryFailureTop(q *AppDeliveryStatsQuery, limit int) ([]AppF
 	if err != nil {
 		return nil, fmt.Errorf("store: app failure top: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]AppFailureCount, 0, limit)
 	for rows.Next() {
 		var fc AppFailureCount

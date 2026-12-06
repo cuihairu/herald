@@ -281,10 +281,10 @@ func Render(s Snapshot, loc *time.Location) string {
 		lines = append(lines, "失败 TOP: "+strings.Join(parts, " / "))
 	}
 	if s.Prev != nil {
-		switch {
-		case s.Prev.Total == 0:
+		switch pt := s.Prev.Total; pt {
+		case 0:
 			lines = append(lines, "趋势: 上期无投递")
-		case s.Prev.Total == s.Total:
+		case s.Total:
 			lines = append(lines, "趋势: 较上期 持平")
 		default:
 			pct := float64(s.Total-s.Prev.Total) / float64(s.Prev.Total) * 100
