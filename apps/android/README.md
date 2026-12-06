@@ -8,6 +8,7 @@ The native Android client (M8): Kotlin + Jetpack Compose. The backend faces it c
   - Login face (JWT, contract §3) → registers the device (§4 upsert: fresh bind / token refresh / rebind all land on the same call).
   - Notification list (§1 recipient face) with server-stamped `deep_link` / `web_url` jump targets (§2 — the client renders, never infers).
   - `HeraldDeepLink` parses `herald://delivery/{id}`; the manifest handles the VIEW intent for push-time jumps.
+  - Receive face: `HeraldFirebaseMessagingService` (token upsert + data-message handling) → `HeraldPush` posts one notification per delivery on the `herald-deliveries` channel, whose tap opens `MainActivity` with the server-stamped deep link (singleTask + `onNewIntent` route to the detail face). `HeraldPushPayload` holds the parse rules (notification section wins for text; `delivery_id`/`deep_link` data keys; fallback to the list when the payload carries no delivery identity).
 
 ## Build (Ubuntu, no IDE)
 
@@ -16,7 +17,7 @@ Requires JDK 17+ and an Android SDK (platform 35, build-tools 35). Point `ANDROI
 ```bash
 cd apps/android
 ANDROID_HOME=~/android-sdk ./gradlew assembleDebug        # debug APK → app/build/outputs/apk/debug/
-ANDROID_HOME=~/android-sdk ./gradlew testDebugUnitTest    # JVM unit tests (API transport + deep link + URL)
+ANDROID_HOME=~/android-sdk ./gradlew testDebugUnitTest    # JVM unit tests (API transport + deep link + push payload)
 ```
 
 ## Emulator instrumentation
@@ -48,8 +49,21 @@ The chain: type server/user/pass → sign in (registers the device) → device c
 
 Text entry uses the `SetText` semantics action (`performTextReplacement`), not IME injection — CI emulators with a handicapped IME channel still accept it.
 
+### The receive face test (HeraldPushITest)
+
+Notification posting, the POST_NOTIFICATIONS gate, and a push tap deep-linking to the detail. The tap leg needs `herald.server` (like the faces test) and skips without it; the posting legs always run:
+
+```bash
+ANDROID_HOME=~/android-sdk ANDROID_SERIAL=emulator-5556 ./gradlew connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.herald.server=http://10.0.2.2:8765 \
+  -Pandroid.testInstrumentationRunnerArguments.herald.user=heraldm802 \
+  -Pandroid.testInstrumentationRunnerArguments.herald.pass=m802-accept-991
+```
+
+The chain: post a notification for a `delivery_id` payload (channel + title + tappable `contentIntent`) → post a fallback notification when the payload carries no delivery identity (tap opens the list) → log in against the scratch server → post for the seeded row → fire the notification's PendingIntent → the deep-link detail renders. The tests pre-grant POST_NOTIFICATIONS through `UiAutomation` before the activity launches so the runtime dialog never steals the compose window (a revoke is not tested: revoking a runtime permission kills the app process and takes the run down with it).
+
 ## Notes
 
 - Versions live in `gradle/libs.versions.toml`; the Gradle wrapper is committed so no host Gradle install is needed (`./gradlew` bootstraps its own distribution).
-- Push channels (FCM overseas / JPush domestic) arrive with the push anchor of M8-02; credentials stay server-side per the mobile contract — the app only holds a runtime push token. Until a channel SDK lands, the bind uses an install-scoped placeholder token (`SessionStore.pushToken`), which exercises the register/refresh/rebind lifecycle but cannot receive vendor pushes.
+- Push channels (FCM overseas / JPush domestic) arrive with the push anchor of M8-02; credentials stay server-side per the mobile contract — the app only holds a runtime push token. FCM transport needs a Firebase project (`google-services.json` + the google-services Gradle plugin) before the service is ever invoked; the payload handling itself is channel-agnostic and ships with this milestone. Until a vendor SDK lands, the bind uses an install-scoped placeholder token (`SessionStore.pushToken`), which exercises the register/refresh/rebind lifecycle but cannot receive vendor pushes.
 - The session (JWT + server + username + token) lives in private-mode `SharedPreferences`.

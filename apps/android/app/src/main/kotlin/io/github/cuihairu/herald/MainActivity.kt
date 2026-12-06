@@ -1,6 +1,9 @@
 package io.github.cuihairu.herald
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -44,9 +47,10 @@ import java.util.Locale
 
 /**
  * M8-02 channel-agnostic faces: login (JWT), device bind (register-device
- * upsert), recipient notification list and the deep-link jump (contract
- * §1-§4). The push receive face needs a real vendor channel and is not
- * part of this activity yet.
+ * upsert), recipient notification list, push receive ([HeraldPush] +
+ * [HeraldFirebaseMessagingService]) and the deep-link jump (contract §1-§4).
+ * The receive path lands here as a notification tap through the same
+ * ACTION_VIEW intent the list rows use.
  */
 class MainActivity : ComponentActivity() {
 
@@ -60,7 +64,14 @@ class MainActivity : ComponentActivity() {
         api.baseUrl = session.serverUrl
         api.jwt = session.jwt
         takeDeepLink(intent)
+        requestNotificationPermission()
         setContent { MaterialTheme { Surface(modifier = Modifier.fillMaxSize()) { App() } } }
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -203,11 +214,17 @@ class MainActivity : ComponentActivity() {
             } finally {
                 loaded = true
             }
-            pendingLink?.let { link ->
-                rows.firstOrNull { it.id == link.id }?.let { row ->
-                    onDeepLinkConsumed()
-                    onOpen(row)
-                }
+        }
+
+        // Deep-link resolution runs against the loaded rows on both the
+        // cold start and the warm tap (pendingLink can arrive after the
+        // load effect already ran, e.g. a push notification while the
+        // list is showing).
+        LaunchedEffect(pendingLink, rows) {
+            val link = pendingLink ?: return@LaunchedEffect
+            rows.firstOrNull { it.id == link.id }?.let { row ->
+                onDeepLinkConsumed()
+                onOpen(row)
             }
         }
 
@@ -292,10 +309,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun appVersion(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: ""
-    } catch (_: Exception) {
-        ""
+    private fun appVersion(): String = appVersion(this)
+
+    private companion object {
+        const val REQUEST_NOTIFICATIONS = 0x6d31
     }
 
     private fun formatDate(epochSeconds: Long): String =

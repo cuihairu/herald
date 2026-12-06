@@ -32,6 +32,7 @@ class HeraldFacesITest {
     @get:Rule
     val compose = createEmptyComposeRule()
 
+
     @Before
     fun freshSession() {
         // Start from a logged-out state regardless of what a previous run
@@ -39,6 +40,13 @@ class HeraldFacesITest {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         ctx.getSharedPreferences("herald_session", android.content.Context.MODE_PRIVATE)
             .edit().clear().commit()
+        // Pre-grant the receive face's runtime permission so MainActivity's
+        // request never raises the system dialog over the compose window.
+        InstrumentationRegistry.getInstrumentation().uiAutomation
+            .grantRuntimePermission(
+                ctx.packageName,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            )
     }
 
     @Test
@@ -72,12 +80,16 @@ class HeraldFacesITest {
             throw e
         }
 
-        // Bind face: the just-registered device is on /mobile/devices.
+        // Bind face: the just-registered device is on /mobile/devices. The
+        // scratch server keeps every run's device row, so match the first.
         compose.waitUntil("device card", 15_000) {
             compose.onAllNodesWithText("device android", substring = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        assertTrue(compose.onNodeWithText("device android", substring = true).assertExists().toString().isNotEmpty())
+        assertTrue(
+            compose.onAllNodesWithText("device android", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
 
         // List face: the seeded row (category system → status delivered).
         compose.waitUntil("seeded row", 15_000) {
@@ -90,5 +102,8 @@ class HeraldFacesITest {
             compose.onAllNodesWithText("deep link: herald://delivery/", substring = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
+
+        // Left running: the runner tears it down between classes, and a
+        // singleTask activity cannot be closed by scenario anyway.
     }
 }
