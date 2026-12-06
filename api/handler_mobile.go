@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/cuihairu/herald/core/audience"
 	"github.com/cuihairu/herald/core/auth"
 	"github.com/cuihairu/herald/internal/store"
 )
@@ -171,9 +172,19 @@ type mobileNotification struct {
 // visibleAudiences computes the recipient-list filter set per request
 // (contract §1): the username itself plus every audience the live
 // registry lists the username in — no cache, so membership changes take
-// effect on the next read.
+// effect on the next read. Each id enters the set in both shapes it can
+// wear in the ledger: bare (registry vocabulary, direct store writes)
+// and ref-prefixed ("user:<id>" — the §3 wire vocabulary the dispatch
+// face stamps on every row, audienceIDOfTarget keeps the prefix).
 func (h *Handler) visibleAudiences(r *http.Request, username string) []string {
-	visible := []string{username}
+	add := func(visible []string, id string) []string {
+		visible = append(visible, id)
+		if !audience.IsUserRef(id) {
+			return append(visible, audience.UserPrefix+id)
+		}
+		return visible
+	}
+	visible := add(nil, username)
 	if h.audiencesManager == nil {
 		return visible
 	}
@@ -184,7 +195,7 @@ func (h *Handler) visibleAudiences(r *http.Request, username string) []string {
 	for _, e := range entries {
 		for _, name := range e.Recipients {
 			if name == username {
-				visible = append(visible, e.ID)
+				visible = add(visible, e.ID)
 				break
 			}
 		}

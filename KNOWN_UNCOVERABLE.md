@@ -38,7 +38,8 @@
 - `github.com/cuihairu/herald/api/handler_console.go:639` — `HandleConsoleAppBriefPreview` 里 `AppBriefRef` 之后 `ErrNotFound` 转 404 的守卫（APP-M5-02）。同型：前置装载刚命中同一 appID（两读同扫 apps/users），紧随的重读却查无此行——请求中并发删除的调度窗口，单线程 handler 内两次读无让渡点，确定性构造不可行。非 NotFound 存储故障臂（500）已由 `TestConsoleBriefStorageFaultsAre500`（DROP users / DROP app_deliveries）实测。行号 2026-12-06 随 APP-M5-02 批次照 go1.26.6 profile 登记（632.40,635.4）；同日随 APP-M5-03 批次（SetBriefLocation setter 前置插入 +7 行）整体下移，重抄至 :639（639.40,642.4）。
 ## api/handler_mobile.go
 
-- `github.com/cuihairu/herald/api/handler_mobile.go:181` — `visibleAudiences` 里 `audiencesManager.List` 失败降级守卫（APP-M7-03）。`audience.Manager.List` 只读构造时建好的内存快照表，恒返回 nil 错误（无 I/O、无注入点），且 handler 持有的是具体类型 `*audience.Manager` 而非 seam 接口，api 测试无从构造失败。降级语义（读失败仍保底 username 直属行）与正常路径已由 `TestMobileNotificationsFace` 实测。行号 2026-12-06 随 APP-M7-03 批次照 go1.26.6 profile 登记（181.16,183.3）。
+- `github.com/cuihairu/herald/api/handler_mobile.go:192` — `visibleAudiences` 里 `audiencesManager.List` 失败降级守卫（APP-M7-03）。`audience.Manager.List` 只读构造时建好的内存快照表，恒返回 nil 错误（无 I/O、无注入点），且 handler 持有的是具体类型 `*audience.Manager` 而非 seam 接口，api 测试无从构造失败。降级语义（读失败仍保底 username 直属行）与正常路径已由 `TestMobileNotificationsFace` 实测。行号 2026-12-06 随 APP-M8-02 批次（visibleAudiences 双词汇重构）平移重登记（192.16,194.3）；同函数 nil-manager 臂由 `TestMobileNotificationsNoAudienceManager` 实测。
+- `github.com/cuihairu/herald/api/handler_mobile.go:185` — `visibleAudiences` 内 `add` 闭包的 ref-形状直通臂（APP-M8-02）：入参已带 `user:` 前缀时不重复加前缀。两个生产词表都进不去——受众 id 走 `idPattern`（`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`，无冒号），注册用户名走 `validUsername`（同字集），即调用点的 id/username 恒为裸形状；该臂是对未来 ref 形状输入的范式保持防御。正常路径（裸 id 加前缀 + 已加前缀行的双词汇匹配）由 `TestMobileNotificationsFace` 的 ref 形状种子行实测。行号 2026-12-06 随 APP-M8-02 批次照 go1.26.6 profile 登记（185.3,185.17）。
 
 ## cmd/heraldd/main.go
 

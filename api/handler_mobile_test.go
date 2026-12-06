@@ -238,6 +238,10 @@ func TestMobileNotificationsFace(t *testing.T) {
 			mk("n-own", "alice", -time.Hour),
 			mk("n-squad", "squad-a", -30*time.Minute),
 			mk("n-foreign", "bob", -20*time.Minute),
+			// The dispatch face stamps rows ref-shaped ("user:<id>", the
+			// §3 wire vocabulary) — the visible set must match those too.
+			mk("n-own-ref", "user:alice", -15*time.Minute),
+			mk("n-squad-ref", "user:squad-a", -10*time.Minute),
 		}
 		if err := db.SaveAppDeliveries(batch); err != nil {
 			t.Fatalf("seed: %v", err)
@@ -252,6 +256,10 @@ func TestMobileNotificationsFace(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, `"id":"n-squad"`) || !strings.Contains(body, `"id":"n-own"`) {
 		t.Fatalf("own rows missing: %s", body)
+	}
+	// Ref-shaped rows (production dispatch vocabulary) surface equally.
+	if !strings.Contains(body, `"id":"n-own-ref"`) || !strings.Contains(body, `"id":"n-squad-ref"`) {
+		t.Fatalf("ref-shaped rows missing: %s", body)
 	}
 	if strings.Contains(body, "n-foreign") {
 		t.Fatalf("foreign audience row leaked: %s", body)
@@ -270,6 +278,42 @@ func TestMobileNotificationsFace(t *testing.T) {
 	w = mobileDo(t, h, http.MethodGet, "/api/v1/mobile/notifications", "", mobileJWT("carol"))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"notifications":[]`) {
 		t.Fatalf("no-audience user: %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+// APP-M8-02 验收补臂：无受众管理器的部署（SetMobileStore 但不
+// SetAudiencesManager）可见集退化为 username 直属行——所属受众的行
+// 一律不可见，ref 形状的种子行与裸 id 同判。
+func TestMobileNotificationsNoAudienceManager(t *testing.T) {
+	h, db := newConsoleHandler(t)
+	h.SetMobileStore(db)
+
+	base := time.Unix(1764900000, 0)
+	batch := []*store.AppDelivery{
+		{ID: "n-own", AppID: "demo", Provider: "fcm", Status: "delivered",
+			AudienceID: "alice", Category: "deploy", Source: "app:demo",
+			CreatedAt: base, UpdatedAt: base},
+		{ID: "n-own-ref", AppID: "demo", Provider: "fcm", Status: "delivered",
+			AudienceID: "user:alice", Category: "deploy", Source: "app:demo",
+			CreatedAt: base.Add(-time.Minute), UpdatedAt: base.Add(-time.Minute)},
+		{ID: "n-squad", AppID: "demo", Provider: "fcm", Status: "delivered",
+			AudienceID: "user:squad-a", Category: "deploy", Source: "app:demo",
+			CreatedAt: base.Add(-2 * time.Minute), UpdatedAt: base.Add(-2 * time.Minute)},
+	}
+	if err := db.SaveAppDeliveries(batch); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	w := mobileDo(t, h, http.MethodGet, "/api/v1/mobile/notifications", "", mobileJWT("alice"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list: %d (%s)", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `"id":"n-own"`) || !strings.Contains(body, `"id":"n-own-ref"`) {
+		t.Fatalf("own rows missing: %s", body)
+	}
+	if strings.Contains(body, "n-squad") {
+		t.Fatalf("audience row leaked without audiences manager: %s", body)
 	}
 }
 
