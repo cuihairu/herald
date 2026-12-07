@@ -493,6 +493,37 @@ func TestNewQueue(t *testing.T) {
 			}
 		}
 	})
+
+	// Design §2.5 extension contract ②: a backend joins by registering its
+	// queue.type; the factory must dispatch to it like any built-in.
+	t.Run("newly registered type dispatches through the registry", func(t *testing.T) {
+		registerQueueType("contract-stub", func(*QueueConfig) (core.Queue, error) {
+			return NewMemoryQueue(&QueueConfig{})
+		})
+		t.Cleanup(func() { delete(builders, "contract-stub") })
+
+		q, err := NewQueue(&QueueConfig{Type: "contract-stub"})
+		if err != nil {
+			t.Fatalf("build registered type: %v", err)
+		}
+		defer func() { _ = q.Close() }()
+		// The stub built a memory queue: prove the dispatch happened by
+		// exercising it.
+		if err := q.Push(context.Background(), &core.DeliveryTask{ID: "stub-1"}); err != nil {
+			t.Fatalf("push through stub: %v", err)
+		}
+	})
+
+	// A duplicate registration is a programming error at init time; it
+	// must panic instead of silently replacing the existing builder.
+	t.Run("duplicate registration panics", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic on duplicate registration, got none")
+			}
+		}()
+		registerQueueType("memory", NewMemoryQueue)
+	})
 }
 
 func TestQueueError(t *testing.T) {

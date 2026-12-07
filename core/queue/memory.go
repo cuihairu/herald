@@ -42,6 +42,10 @@ func NewMemoryQueue(config *QueueConfig) (core.Queue, error) {
 	}, nil
 }
 
+func init() {
+	registerQueueType("memory", NewMemoryQueue)
+}
+
 func (q *memoryQueue) Push(ctx context.Context, task *core.DeliveryTask) error {
 	q.mu.RLock()
 	defer q.mu.RUnlock()

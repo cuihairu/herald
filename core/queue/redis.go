@@ -80,6 +80,10 @@ func NewRedisQueue(config *QueueConfig) (core.Queue, error) {
 	}, nil
 }
 
+func init() {
+	registerQueueType("redis", NewRedisQueue)
+}
+
 func (q *redisQueue) Push(ctx context.Context, task *core.DeliveryTask) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()

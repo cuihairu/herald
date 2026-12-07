@@ -165,7 +165,7 @@ User（console 注册/登录；bcrypt + JWT，复用 core/auth）
 
 - **一切跨副本投递必须过队列门面**：API 副本禁止直接调用 provider 或直接写投递终态；入队失败按现有语义重试并暴露指标，不静默丢弃。
 - **默认实现 = redis**（用户拍板 2026-12-07）：多副本部署是目标形态，默认值从 `memory` 改为 `redis` 时必须同时校验 `queue.redis.addr` 非空——缺连接配置直接启动失败并给出可操作报错，禁止回落单机队列静默续跑。`memory` 保留为显式开发/单进程选项（本地默认 compose、测试与 `HERALD_DEV=1` 场景用 memory 的路径在部署文档声明），不删除。
-- **可替换后端的扩展契约**：新增实现（候选：NATS JetStream、RabbitMQ、Kafka）= ①实现 `core.Queue`（+`Scheduler` 语义映射到对应 broker 的延迟机制）②工厂注册一个 `queue.type` 字符串③在 `QueueConfig` 下挂自己的连接配置段④提供与 redis 版同型的契约测试（复用 `queue_test.go` 的共享语义套件：Push/Pop/Ack/Nack 重试/终态分流/并发/关闭幂等）。禁止实现绕过接口扩展私有动词。
+- **可替换后端的扩展契约**：新增实现（候选：NATS JetStream、RabbitMQ、Kafka）= ①实现 `core.Queue`（+`Scheduler` 语义映射到对应 broker 的延迟机制）②工厂注册一个 `queue.type` 字符串（`registerQueueType`，重复注册 panic）③在 `QueueConfig` 下挂自己的连接配置段④提供与 redis 版同型的契约测试（复用 `core/queue/contract_test.go` 的共享语义套件：Push/Pop/Ack/Nack 重试/终态分流/并发/关闭幂等，在 `contractBackends` 加一条即接入）。禁止实现绕过接口扩展私有动词。
 - **多副本消费语义沿用 Redis 版已验证的行为**：consumer group 竞争消费、pending 认领（Ack/Nack + taskID 映射）、同一任务不双投；后端不具备等价能力时不准接入（如无 group 语义的队列需在实现层补齐幂等键）。
 - **吞吐与顺序**：跨渠道不保证全局顺序；同渠道按 channel 前缀分流的排序需求出现时再做 keyed partition，不在门面层预造。
 
