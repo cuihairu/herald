@@ -159,7 +159,7 @@ routes:
 # queue.redis.addr，缺失会直接拒起，不会静默回落单机队列。单机开发请
 # 保留下面的显式 memory。
 queue:
-  type: memory          # memory | redis（缺省默认：redis）
+  type: memory          # memory | redis | nats（缺省默认：redis）
   size: 10000           # 队列容量
   workers: 0            # 本地 Worker 数量（0 = 自动，默认 CPU核心数*2+1）
   # redis:              # type=redis 时需要配置（addr 必填）
@@ -168,6 +168,12 @@ queue:
   #   db: 0             # 可选
   #   stream: "herald:tasks"
   #   group: "herald-workers"
+  # nats:               # type=nats 时需要配置（addr 必填）
+  #   addr: "localhost:4222"
+  #   token: ""          # 可选
+  #   stream: "HERALD-TASKS"
+  #   subject: "herald.tasks"
+  #   consumer: "herald-workers"
 
 # 重试配置
 retry:
@@ -377,7 +383,7 @@ providers:
 
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `type` | string | `redis` | 队列类型：`memory`（单机）或 `redis`（分布式）。缺省 = `redis`，此时必须配置 `queue.redis.addr`，缺失拒起 |
+| `type` | string | `redis` | 队列类型：`memory`（单机）、`redis`（分布式，缺省）或 `nats`（JetStream 备选）。`redis` 需 `queue.redis.addr`、`nats` 需 `queue.nats.addr`，缺失拒起 |
 | `size` | int | `10000` | 队列容量 |
 | `workers` | int | `CPU*2+1` | 本地 Worker 并发数 |
 
@@ -390,6 +396,13 @@ providers:
 |------|-----------|------|
 | 单机开发/小规模 | `memory`（显式声明） | 所有 Worker 在同一进程内；零配置库默认值（`config.Default`） |
 | 分布式/高可用 | `redis`（`queue.type` 缺省时的默认值） | 调度器和 Worker 可以独立部署；`queue.redis.addr` 必填，缺失拒起 |
+| 分布式（NATS JetStream 备选） | `nats` | 同样的独立部署形态；`queue.nats.addr` 必填；该后端的延迟重试等待是进程内的 |
+
+### NATS 队列要求
+
+- **后端**：NATS JetStream（durable pull consumer，多 Worker 竞争同一 durable 消费者 = consumer group 语义）
+- **投递裁决**：可重试 Nack 映射 NAK（即时重投），终态 Nack 映射 TERM（永不再投）
+- **延迟重试等待**（`Schedule`）在该后端是进程内的：到期条目由下一次 `Pop` 发布；重启会放弃尚未到期的等待（redis 后端会持久化它们）
 
 ### Redis 队列要求
 

@@ -12,6 +12,7 @@ type QueueConfig struct {
 	Size    int           `yaml:"size"`
 	Timeout time.Duration `yaml:"timeout"`
 	Redis   RedisConfig   `yaml:"redis"`
+	NATS    NATSConfig    `yaml:"nats"`
 }
 
 // RedisConfig is the redis queue configuration

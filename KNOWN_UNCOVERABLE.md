@@ -127,3 +127,7 @@
 ## tools/apisixgen/main.go
 
 - `github.com/cuihairu/herald/tools/apisixgen/main.go:20` — `if err := run(...); err != nil` 失败分支块（`fmt.Fprintln` + `os.Exit(1)`），同上：exit 路径跳过 GOCOVERDIR 转储。失败语义已由 `run()` 层的 `TestRunRefusesBrokenInputs` 逐臂实测；main 只是转发该错误退出码。行号 2026-12-05 随 CI 100% 覆盖门批次照 go1.26.6 profile 登记（20.63,23.3）。
+
+## core/queue/nats.go
+
+- `github.com/cuihairu/herald/core/queue/nats.go:91` — `jetstream.New(conn)` 失败分支块（`conn.Close()` + 包装报错）。到达条件：`nats.Connect` 成功后、`jetstream.New` 执行的窗口内连接死亡——`NewNATSQueue` 在同一函数内顺序执行 Connect→jetstream.New，外部无注入点（嵌入 server 可控的是启停时机，关停竞态不确定，无法确定性驱动）；`jetstream.New` 本身只做客户端侧包装（异步订阅），对活连接不产生服务端往返错误。防御语义必要：js 为 nil 的后续解引用不可接受。同型的 JS 初始化错误在 JetStream 未启用 server 上由 stream 创建臂（`failed to create stream`，TestNewNATSQueueServerFailures 实测）承担暴露。行号 2026-12-08 随 APP-Q-003 批次照 go1.26.6 profile 登记（91.16,94.3）。

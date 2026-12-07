@@ -47,8 +47,10 @@ func TestServeCmdStartupFailures(t *testing.T) {
 	cases := map[string]string{
 		// Design §2.5: queue.type defaults to redis and a shared queue
 		// needs its address — omitting queue.redis.addr refuses the start
-		// instead of silently falling back to a local Redis.
+		// instead of silently falling back to a local Redis. The nats
+		// backend carries the same contract for its own addr.
 		"redis queue without addr": "queue:\n  type: redis\n",
+		"nats queue without addr":  "queue:\n  type: nats\n",
 		// A rules store pointing at a directory cannot be opened.
 		"rules store is a dir": fmt.Sprintf("rules_store: %s\n", dir),
 		// Only memory and redis are valid rule-state backends.

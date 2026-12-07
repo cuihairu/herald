@@ -57,6 +57,13 @@ func contractBackends(t *testing.T) []contractBackend {
 			},
 			nackRedelivers: true,
 		},
+		{
+			name: "nats",
+			newQueue: func(t *testing.T) core.Queue {
+				return newEmbeddedNATS(t).newQueue(t)
+			},
+			nackRedelivers: true,
+		},
 	}
 }
 

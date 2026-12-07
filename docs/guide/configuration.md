@@ -163,7 +163,7 @@ routes:
 # rather than falling back silently. Keep the explicit memory type below for
 # single-process development.
 queue:
-  type: memory          # memory | redis (default when omitted: redis)
+  type: memory          # memory | redis | nats (default when omitted: redis)
   size: 10000           # queue capacity
   workers: 0            # number of local workers (0 = auto, default CPU cores*2+1)
   # redis:              # required when type=redis (addr must be set)
@@ -172,6 +172,12 @@ queue:
   #   db: 0             # optional
   #   stream: "herald:tasks"
   #   group: "herald-workers"
+  # nats:               # required when type=nats (addr must be set)
+  #   addr: "localhost:4222"
+  #   token: ""          # optional
+  #   stream: "HERALD-TASKS"
+  #   subject: "herald.tasks"
+  #   consumer: "herald-workers"
 
 # Retry configuration
 retry:
@@ -383,7 +389,7 @@ providers:
 
 | Field | Type | Default | Notes |
 |------|------|--------|------|
-| `type` | string | `redis` | Queue type: `memory` (single machine) or `redis` (distributed). Omitted = `redis`, which requires `queue.redis.addr` — heraldd refuses to start without it |
+| `type` | string | `redis` | Queue type: `memory` (single machine), `redis` (distributed, default) or `nats` (JetStream alternative). `redis` requires `queue.redis.addr`, `nats` requires `queue.nats.addr` — heraldd refuses to start without the address |
 | `size` | int | `10000` | Queue capacity |
 | `workers` | int | `CPU*2+1` | Local worker concurrency |
 
@@ -396,6 +402,13 @@ internal command timeout); configuring it has no effect.
 |------|-----------|------|
 | Single-machine development/small scale | `memory` (explicit) | All workers in the same process; the zero-config library default (`config.Default`) |
 | Distributed/high availability | `redis` (the default when `queue.type` is omitted) | Scheduler and workers can be deployed independently; `queue.redis.addr` is mandatory |
+| Distributed (NATS JetStream alternative) | `nats` | Same independent deployment shape; `queue.nats.addr` is mandatory; scheduled retry waits are process-local on this backend |
+
+### NATS queue requirements
+
+- **Backend**: NATS JetStream (durable pull consumer, competing consumers on one durable = the consumer-group property)
+- **Delivery verdicts**: retryable Nack maps to NAK (instant redelivery), terminal Nack maps to TERM (never redelivered)
+- **Scheduled retry waits** (`Schedule`) are process-local on this backend: due entries are published by the next `Pop`; a restart abandons still-delayed tasks (the redis backend persists them)
 
 ### Redis queue requirements
 
