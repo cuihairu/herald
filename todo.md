@@ -99,6 +99,12 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 - [ ] APP-M6-00 [P2] 有具体集成需求时先定稿签名协议。明确威胁模型、签名密钥与 Bearer 凭证的关系、轮换行为、签名覆盖字段和多实例重放语义。
 - [ ] APP-M6-01 [P2] 按定稿协议实现 per-app 签名开关和接入文档。验收覆盖合法签名、缺签名、过期、重放及密钥轮换。
 
+### MQ 门面落地（2026-12-07 用户令：api 水平扩展 + 队列门面化，默认 redis 可替换）
+
+- [ ] APP-Q-001 [P1] 队列门面契约收编：默认实现切 redis（`queue.type` 缺省 redis + addr 校验启动失败不静默回落）、工厂报错列出已注册实现、memory 保留为显式开发选项；测试钉住三条验收口径（docs/design/app-platform.md §2.5）。
+- [ ] APP-Q-002 [P1] 工厂注册表化：`NewQueue` 从 switch 改注册表（type→builder map），补共享语义契约测试套件（Push/Pop/Ack/Nack 重试/终态分流/并发/关闭幂等），为多后端接入铺路。
+- [ ] APP-Q-003 [P2] 第二个后端实现（候选 NATS JetStream 或 RabbitMQ，实现前先调研 star/维护度/license 定选）：实现 core.Queue + Scheduler 语义映射 + 契约测试四腿全绿，证明门面可替换性。依赖 APP-Q-002。
+
 ### 验收基线
 
 - 后端逐项运行行为测试和 `go test ./...`。PostgreSQL 相关验收使用真实实例；M1–M2 开放自助接入前，以实际 `heraldd serve` 的 HTTP 链路和结果为准，测试因数据库不可达而跳过时保留待验收状态。

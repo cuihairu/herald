@@ -113,7 +113,7 @@ User（console 注册/登录；bcrypt + JWT，复用 core/auth）
 
 ### 2.2 认证协议
 
-- **默认**：`Authorization: Bearer her_sk_...`（现 `appSecret(r)` 通路不变，加 appid 维度后变为 `X-Herald-AppId` + Bearer）。
+- 默认继续使用 `/api/v1/apps/{app}/…` 和 `Authorization: Bearer her_sk_...`。路径中的 `{app}` 选定命名空间，Herald 校验凭证和 endpoint scope。独立域名沿用现有路径与鉴权方式，SDK 通过 base URL 切换入口。
 - **可选签名**（per-app 开关，默认关）：
   ```
   X-Herald-AppId: her_xxxx
@@ -128,6 +128,57 @@ User（console 注册/登录；bcrypt + JWT，复用 core/auth）
 ### 2.3 与 Registry 的关系
 
 `core/apps.Registry` 增加 runtime 写入面（`AddApp` / `AddToken` / `RevokeToken` / `DisableApp`），锁纪律沿用现有 `RWMutex`；internal/store 作为真源，启动时 seed = config YAML ∪ DB（同名冲突 DB 覆盖需在实现时明确——**采用 config 优先，DB 拒绝重名**）。
+
+### 2.4 独立 App API 与水平扩展
+
+#### 域名与运行角色
+
+- `api.herald.example.com` 是 App API 的示例域名。由 APISIX 终止 TLS，把经过显式允许的 `/api/v1/apps/{app}/…` 路由转发给私网 API 上游。`GET /api/v1/apps` 是管理面列表，应由 Console 域名提供。登录、注册、审批、全局管理和 Worker 控制入口各自留在相应入口。
+- `console.herald.example.com` 提供 Dashboard、登录与管理 API。App API、Console、Worker 可以沿用同一构建产物，通过运行角色分别部署。第一步可让两个域名指向同一服务的不同路由，之后再拆分进程。保留现有单进程部署方式。
+- API 接入流量增加时扩容 API 副本。发送队列积压时按渠道容量扩容 Worker。多实例使用共享 Redis Streams 传递投递任务，定时任务由独立调度角色或协调机制执行。
+
+#### 按 AppID 限速
+
+- APISIX 对入口做限流，例如按来源 IP 和路由约束突发访问。首版 App 配额由 Herald 执行。Herald 校验 App 凭证和 scope 后，从鉴权结果取得命名空间，作为配额键中的 App 身份。无效凭证、缺少 scope 的请求不消耗 App 配额。
+- 为 App 配置默认配额和单 App 覆盖值，按触发、查询和配置请求分别计数。`dispatch` 与 `events` 共用触发配额。同一 App 的两把轮换凭证、不同入口副本共用对应计数，创建、轮换和吊销凭证均不重置计数。超限返回 HTTP `429` 和 `Retry-After`。一条请求可生成多条投递任务，Worker 继续应用投递渠道的限速配置。
+- 多 API 副本通过 Redis 原子计数统一执法。启用 App 限流时，计数服务故障返回可重试的 `503` 并记录指标，避免在故障期间放开配额。多 APISIX 节点需要共享入口配额时，同样使用 Redis 计数。后续若将 App 配额移到网关，需先打通可信的 Consumer 身份，并明确凭证轮换和吊销的权威来源，再让网关按 Consumer 计数。 [APISIX 上游](https://apisix.apache.org/docs/apisix/terminology/upstream/) · [APISIX 限流](https://apisix.apache.org/docs/apisix/plugins/limit-count/)
+
+#### 扩容前的状态与验收
+
+当前 `heraldd serve` 同时启动 HTTP API、Worker 池和定时任务。App Registry 在启动时加载，受众关系、联系面和去重仍有进程内状态。共享队列仅覆盖任务分发，API 多副本需满足以下条件。
+
+| 状态 | 多副本要求 |
+|---|---|
+| App 生命周期、凭证和配额策略 | PostgreSQL 为 DB App 的权威数据源。创建、策略变更、吊销、禁用与恢复在各 API 副本按同一规则生效，配置种子 App 保持兼容。 |
+| 模板、受众规则、偏好和去重 | 为开放的 API 路由共享所需状态，或统一交由具备一致状态的编排组件处理。按 App 和事件标识协调跨副本重试，同时保持现有触发响应契约。 |
+| 投递查询与定时工作 | Worker 的投递终态写入共享历史，API 从各副本均可查询。Digest 等定时工作由明确的调度角色或选主机制执行，需共享其处理的数据。 |
+
+用同一域名下的两个 API 副本做真实 HTTP 验收。验证同 App 跨副本共用配额、另一 App 的额度独立、轮换中的两把 key 共用额度、吊销后两副本都拒绝、同一事件跨副本重试只产生一次预期的投递计划，以及任一副本可查到 Worker 的终态。测试重试与入队失败的恢复边界，投递仍遵循现有队列语义。
+
+### 2.5 消息队列门面（多副本投递底座）
+
+#### 现状与定位
+
+投递队列的门面已经存在并被全链使用：`core.Queue` 接口（`Push/Pop/Ack/Nack` + 可选 `Scheduler` 延迟重试）是 API 触发面（`core/service/enqueue.go`）与 Worker 池（`core/worker`）之间唯一的解耦点；`queue.NewQueue` 工厂按 `queue.type` 分派 `memory` 与 `redis`（Redis Streams + consumer group + ZSET 延迟重试）两个实现。本节把这一现状收编为显式架构契约，并补齐「可配置其他消息队列」的扩展面。
+
+#### 契约
+
+- **一切跨副本投递必须过队列门面**：API 副本禁止直接调用 provider 或直接写投递终态；入队失败按现有语义重试并暴露指标，不静默丢弃。
+- **默认实现 = redis**（用户拍板 2026-12-07）：多副本部署是目标形态，默认值从 `memory` 改为 `redis` 时必须同时校验 `queue.redis.addr` 非空——缺连接配置直接启动失败并给出可操作报错，禁止回落单机队列静默续跑。`memory` 保留为显式开发/单进程选项（本地默认 compose、测试与 `HERALD_DEV=1` 场景用 memory 的路径在部署文档声明），不删除。
+- **可替换后端的扩展契约**：新增实现（候选：NATS JetStream、RabbitMQ、Kafka）= ①实现 `core.Queue`（+`Scheduler` 语义映射到对应 broker 的延迟机制）②工厂注册一个 `queue.type` 字符串③在 `QueueConfig` 下挂自己的连接配置段④提供与 redis 版同型的契约测试（复用 `queue_test.go` 的共享语义套件：Push/Pop/Ack/Nack 重试/终态分流/并发/关闭幂等）。禁止实现绕过接口扩展私有动词。
+- **多副本消费语义沿用 Redis 版已验证的行为**：consumer group 竞争消费、pending 认领（Ack/Nack + taskID 映射）、同一任务不双投；后端不具备等价能力时不准接入（如无 group 语义的队列需在实现层补齐幂等键）。
+- **吞吐与顺序**：跨渠道不保证全局顺序；同渠道按 channel 前缀分流的排序需求出现时再做 keyed partition，不在门面层预造。
+
+#### 与 §2.4 的关系
+
+§2.4 的「多实例使用共享 Redis Streams」即本门面的 redis 实现；本节生效后该句读作「共享队列（默认 redis，可替换）」。digest/定时任务的调度角色选主仍归 §2.4 表格的第三行，不并入队列门面。
+
+#### 验收口径
+
+1. 配置 `queue.type` 未设或设 `redis` 且 addr 齐全 → 两副本共享一条流，同事件跨副本重试只产生一次投递计划（复用 §2.4 验收第 5 条）。
+2. 配置 `redis` 但 addr 缺失 → 启动失败，报错含「queue.redis.addr 未配置」指引。
+3. 显式 `memory` → 单进程行为与今天完全一致（现有测试全绿）。
+4. 工厂对未知 type 的报错列出全部已注册实现名。
 
 ---
 
@@ -328,7 +379,8 @@ brief:
 ## 7. 安全边界
 
 - secret 哈希落库（sha256），明文仅创建/轮换响应出现一次；日志/错误面永不落 secret。
-- app 侧查询强制 `source=appid` 收窄，console 侧强制 owner 校验——**跨 app 不可见**。
+- App 侧查询按 `source=app:<命名空间>` 收窄，Console 侧强制 owner 校验，保持跨 App 隔离。
+- 公共 App API 域名仅暴露 App 路由，按认证后的 App 身份执行配额。鉴权、共享计数和副本验收见 §2.4。
 - 登录/注册复用 core/auth 登录限流；注册接口单独限流（IP 维度，防灌水）。
 - approval 模式下注册用户默认禁用，管理员放行后可建 app。
 - 吊销即时生效：credential 查询走 store 实时读（对齐现有 dynamicKeys 模式），不做长缓存。
@@ -339,9 +391,9 @@ brief:
 
 | 里程碑 | 内容 | 依赖 |
 |---|---|---|
-| M1 凭证底座 | **PG 接缝**（store.Open 加 dialect 参数 + pgx/v5 依赖 + 双方言迁移文件）+ 五表迁移（users/apps/app_secrets/app_events/app_deliveries/cleanup_state）+ Registry runtime 写入面 + appid/secret 生成与双 key 轮换 API | 无 |
+| M1 凭证底座与独立接入 | PostgreSQL 正式启动、六表迁移、双 key 轮换与凭证实时生效、独立 App API 域名和按 AppID 的共享配额，随后验证多副本鉴权及触发一致性 | 无 |
 | M2 用户注册 | 注册/登录（复用 JWT）+ registration 开关 + 限流 + console 鉴权中间件 | M1 |
-| M3 历史落库 | 终态异步落库 + 7 天清理 job + app/console 查询面切 DB∪热窗 | M1 |
+| M3 历史落库 | 终态异步落库、7 天清理、App／Console 查询合并数据库与热窗，以及 Worker 终态的跨副本查询验收 | M1 |
 | M4 统计面 | console stats API（SQL 聚合）+ Dashboard「我的应用」列表/详情/趋势图 | M3 |
 | M5 简报 | core/brief Loop + 失败 TOP 归并 + 自投递 + per-app 开关 | M4 |
 | M6 签名增强 | X-Herald-Signature 校验（Stripe 格式）+ per-app 开关 + nonce LRU | M1 |
