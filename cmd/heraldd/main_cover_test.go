@@ -45,6 +45,10 @@ func TestServeCmdStartupFailures(t *testing.T) {
 		t.Fatalf("write bad audiences store: %v", err)
 	}
 	cases := map[string]string{
+		// Design §2.5: queue.type defaults to redis and a shared queue
+		// needs its address — omitting queue.redis.addr refuses the start
+		// instead of silently falling back to a local Redis.
+		"redis queue without addr": "queue:\n  type: redis\n",
 		// A rules store pointing at a directory cannot be opened.
 		"rules store is a dir": fmt.Sprintf("rules_store: %s\n", dir),
 		// Only memory and redis are valid rule-state backends.
@@ -128,7 +132,11 @@ func TestServeCmdStartupFailures(t *testing.T) {
 			// refusal (bound beyond loopback without auth_token) do not fire
 			// before each case reaches its own rejection point inside
 			// serveCmd.
-			path := writeTestConfig(t, "server:\n  addr: 127.0.0.1:0\nwebsocket:\n  addr: 127.0.0.1:0\n"+cfgYAML)
+			// queue: memory in the shared prefix keeps every case's own
+			// rejection reachable: an omitted queue.type now defaults to
+			// redis (design §2.5) and would refuse startup on the missing
+			// redis addr before a case reached its target arm.
+			path := writeTestConfig(t, "server:\n  addr: 127.0.0.1:0\nwebsocket:\n  addr: 127.0.0.1:0\nqueue:\n  type: memory\n"+cfgYAML)
 			if code := serveCmd([]string{"--config", path}); code != 1 {
 				t.Fatalf("serveCmd(%s) = %d, want 1", name, code)
 			}

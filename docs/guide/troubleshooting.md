@@ -10,7 +10,7 @@ Triage by "which step is stuck": check startup first, then sending, and finally 
 | `factory not found: builtin` | The provider's `type` is set to `builtin`. `type` must be a concrete type name: `type: telegram`, `type: aliyunsms`… For the full list see the [Provider Manual](/providers/overview) |
 | `fcm: project_id is required` / `telegram: token is required`, etc. | Required configuration is missing; the error prefix is the provider name. Check the configuration item table in that provider's documentation |
 | `unknown provider type` / `no-such` | `type` is misspelled; check the Provider Manual |
-| `unknown queue type: banana` | `queue.type` only supports `memory` (default) / `redis` (remote workers do not accept memory) |
+| `unknown queue type: banana` | the error lists the registered types (`memory` / `redis`); `redis` is the default when `queue.type` is omitted (memory is the explicit dev option) |
 | `auth enabled but no api_keys configured` | `auth.enabled` is on but `auth.api_keys` is not configured |
 | `address already in use` | `server.addr` (default `:8080`) or `websocket.addr` (default `:8081`) is already in use; change the port or stop the process holding it |
 | `invalid config` | YAML syntax error; the message includes the line number / field |

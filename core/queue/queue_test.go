@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -478,6 +479,20 @@ func TestNewQueue(t *testing.T) {
 			}
 		})
 	}
+
+	// Design §2.5 acceptance 4: the unknown-type error names every
+	// registered implementation so a typo in queue.type is actionable.
+	t.Run("unknown type error lists registered implementations", func(t *testing.T) {
+		_, err := NewQueue(&QueueConfig{Type: "banana"})
+		if err == nil {
+			t.Fatal("expected error for unknown queue type, got nil")
+		}
+		for _, want := range []string{"unknown queue type: banana", "memory", "redis"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error should contain %q, got: %v", want, err)
+			}
+		}
+	})
 }
 
 func TestQueueError(t *testing.T) {
@@ -510,19 +525,25 @@ func TestRedisQueueErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("new redis queue with default values", func(t *testing.T) {
+	// Design §2.5 acceptance 2: type=redis with no queue.redis.addr must
+	// refuse construction with a pointer at the missing key — never fall
+	// back to a local Redis silently.
+	t.Run("redis without addr refuses to build", func(t *testing.T) {
 		config := &QueueConfig{
 			Type:  "redis",
-			Redis: RedisConfig{}, // Empty to use defaults
+			Redis: RedisConfig{},
 		}
 
-		// This will fail if no Redis on localhost:6379
 		_, err := NewRedisQueue(config)
 		if err == nil {
-			t.Log("Redis available with default config")
-			// If Redis is available, we could run more tests
+			t.Fatal("expected an error for empty queue.redis.addr, got nil")
 		}
-		// Expected to fail without Redis: "failed to connect to redis"
+		if !strings.Contains(err.Error(), "queue.redis.addr") {
+			t.Errorf("error should name queue.redis.addr, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "queue.type: memory") {
+			t.Errorf("error should point at the memory dev option, got: %v", err)
+		}
 	})
 
 	t.Run("new redis queue with custom stream and group", func(t *testing.T) {
@@ -546,9 +567,10 @@ func TestRedisQueueConfigDefaults(t *testing.T) {
 	// Test that default values are correctly applied
 	// These are unit tests that verify the logic without requiring Redis
 
-	t.Run("default addr is localhost:6379", func(t *testing.T) {
-		// This is verified by the implementation in NewRedisQueue
-		// When RedisConfig.Addr is empty, it defaults to "localhost:6379"
+	t.Run("addr has no default fallback", func(t *testing.T) {
+		// Verified by "redis without addr refuses to build" above: an
+		// empty RedisConfig.Addr is an error naming queue.redis.addr, not
+		// a silent default to localhost:6379 (design §2.5).
 	})
 
 	t.Run("default stream is herald:tasks", func(t *testing.T) {

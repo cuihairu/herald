@@ -155,11 +155,14 @@ routes:
     - log
 
 # 队列配置
+# queue.type 缺省时默认 redis（多副本形态，设计 §2.5）：此时必须配置
+# queue.redis.addr，缺失会直接拒起，不会静默回落单机队列。单机开发请
+# 保留下面的显式 memory。
 queue:
-  type: memory          # memory | redis
+  type: memory          # memory | redis（缺省默认：redis）
   size: 10000           # 队列容量
   workers: 0            # 本地 Worker 数量（0 = 自动，默认 CPU核心数*2+1）
-  # redis:              # type=redis 时需要配置
+  # redis:              # type=redis 时需要配置（addr 必填）
   #   addr: "localhost:6379"
   #   password: ""      # 可选
   #   db: 0             # 可选
@@ -374,7 +377,7 @@ providers:
 
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `type` | string | `memory` | 队列类型：`memory`（单机）或 `redis`（分布式） |
+| `type` | string | `redis` | 队列类型：`memory`（单机）或 `redis`（分布式）。缺省 = `redis`，此时必须配置 `queue.redis.addr`，缺失拒起 |
 | `size` | int | `10000` | 队列容量 |
 | `workers` | int | `CPU*2+1` | 本地 Worker 并发数 |
 
@@ -385,8 +388,8 @@ providers:
 
 | 场景 | queue.type | 说明 |
 |------|-----------|------|
-| 单机开发/小规模 | `memory` | 所有 Worker 在同一进程内 |
-| 分布式/高可用 | `redis` | 调度器和 Worker 可以独立部署 |
+| 单机开发/小规模 | `memory`（显式声明） | 所有 Worker 在同一进程内；零配置库默认值（`config.Default`） |
+| 分布式/高可用 | `redis`（`queue.type` 缺省时的默认值） | 调度器和 Worker 可以独立部署；`queue.redis.addr` 必填，缺失拒起 |
 
 ### Redis 队列要求
 

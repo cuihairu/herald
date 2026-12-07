@@ -290,7 +290,7 @@ When the relation-filter intersection is empty, nothing is delivered and the rea
 
 ### Deployment Modes
 
-**Single node** (memory queue, all workers in the same process):
+**Single node** (explicit `memory` queue — the dev option; an omitted `queue.type` defaults to `redis` and then requires `queue.redis.addr`):
 
 ```yaml
 queue:

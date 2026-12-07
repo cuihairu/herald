@@ -12,6 +12,8 @@ heraldd worker   # Remote worker mode (consumes from the shared Queue)
 ## Single-Node Deployment
 
 Single-node mode uses the `memory` queue; all workers run inside the same process.
+Declare `queue.type: memory` explicitly — it is the development option (design §2.5);
+an omitted `queue.type` defaults to `redis` for the multi-replica form.
 
 ```bash
 # Build
@@ -44,6 +46,9 @@ providers:
 ## Distributed Deployment
 
 Distributed mode uses the `redis` queue; the scheduler and workers can be deployed independently.
+An omitted `queue.type` resolves to `redis` (design §2.5), and `queue.redis.addr` is then
+mandatory — heraldd refuses to start without it rather than silently falling back to a
+single-process queue.
 
 ### Scheduler Node
 

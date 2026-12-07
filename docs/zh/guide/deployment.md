@@ -12,6 +12,7 @@ heraldd worker   # 远程 Worker 模式（从共享 Queue 消费）
 ## 单机部署
 
 单机模式使用 `memory` 队列，所有 Worker 在同一进程内运行。
+请显式声明 `queue.type: memory`——这是开发选项（设计 §2.5）；`queue.type` 缺省时默认 `redis`（多副本形态）。
 
 ```bash
 # 构建
@@ -44,6 +45,7 @@ providers:
 ## 分布式部署
 
 分布式模式使用 `redis` 队列，调度器和 Worker 可以独立部署。
+`queue.type` 缺省时默认 `redis`（设计 §2.5），此时 `queue.redis.addr` 必填——缺失会直接拒起，不会静默回落单机队列。
 
 ### 调度器节点
 

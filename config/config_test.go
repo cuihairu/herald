@@ -66,8 +66,11 @@ func TestLoad(t *testing.T) {
 		if cfg.WebSocket.MaxMessageSize != 1<<20 {
 			t.Errorf("expected websocket max message size 1 MiB, got %d", cfg.WebSocket.MaxMessageSize)
 		}
-		if cfg.Queue.Type != "memory" {
-			t.Errorf("expected queue type memory, got %s", cfg.Queue.Type)
+		// Design §2.5: an omitted queue.type defaults to redis — a config
+		// with no queue section is a multi-replica deployment, and the
+		// missing queue.redis.addr must fail startup at the queue factory.
+		if cfg.Queue.Type != "redis" {
+			t.Errorf("expected default queue type redis, got %s", cfg.Queue.Type)
 		}
 		if cfg.Queue.Size != 10000 {
 			t.Errorf("expected queue size 10000, got %d", cfg.Queue.Size)
@@ -123,8 +126,21 @@ func TestLoad(t *testing.T) {
 		if cfg.Server.Timeout != 30*time.Second {
 			t.Errorf("expected default server timeout 30s, got %v", cfg.Server.Timeout)
 		}
+		if cfg.Queue.Type != "redis" {
+			t.Errorf("expected default queue type redis, got %s", cfg.Queue.Type)
+		}
+	})
+
+	t.Run("explicit memory queue is preserved", func(t *testing.T) {
+		// Design §2.5 acceptance 3: an explicit queue.type: memory keeps
+		// the single-process behavior for dev/test deployments.
+		path := writeConfigFile(t, "queue:\n  type: memory\n")
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
 		if cfg.Queue.Type != "memory" {
-			t.Errorf("expected default queue type memory, got %s", cfg.Queue.Type)
+			t.Errorf("expected explicit queue type memory, got %s", cfg.Queue.Type)
 		}
 	})
 
@@ -366,6 +382,9 @@ func TestDefault(t *testing.T) {
 	if len(cfg.Auth.AdminUser) != 0 {
 		t.Errorf("expected no default admin user, got %v", cfg.Auth.AdminUser)
 	}
+	// Default is the library/embedded zero config: an in-process queue
+	// with no connection requirements (design §2.5 keeps memory as the
+	// explicit dev option; the yaml deployment default is redis via Load).
 	if cfg.Queue.Type != "memory" {
 		t.Errorf("expected queue type memory, got %s", cfg.Queue.Type)
 	}

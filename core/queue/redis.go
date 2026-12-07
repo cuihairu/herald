@@ -29,11 +29,13 @@ type redisQueue struct {
 
 // NewRedisQueue creates a queue backed by Redis Streams (Redis 5.0+ for
 // streams and consumer groups; scheduled retry waits additionally need
-// 6.2+ for ZRANGE BYSCORE)
+// 6.2+ for ZRANGE BYSCORE). queue.redis.addr is required: an empty addr
+// is a configuration error, never a silent fallback to some local Redis
+// that may belong to an unrelated process (design §2.5).
 func NewRedisQueue(config *QueueConfig) (core.Queue, error) {
 	addr := config.Redis.Addr
 	if addr == "" {
-		addr = "localhost:6379"
+		return nil, fmt.Errorf("queue.redis.addr is required when queue.type is redis (multi-replica deployments need a shared queue; for single-process development set queue.type: memory)")
 	}
 	stream := config.Redis.Stream
 	if stream == "" {

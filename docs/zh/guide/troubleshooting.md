@@ -10,7 +10,7 @@
 | `factory not found: builtin` | provider 的 `type` 写了 `builtin`。`type` 必须是具体类型名：`type: telegram`、`type: aliyunsms`… 完整列表见 [Provider 手册](/providers/overview) |
 | `fcm: project_id is required` / `telegram: token is required` 等 | 必填配置缺失，错误前缀就是 provider 名。对照该 provider 文档的配置项表 |
 | `unknown provider type` / `no-such` | `type` 拼写错误，对照 Provider 手册 |
-| `unknown queue type: banana` | `queue.type` 只支持 `memory`（默认）/ `redis`（远程 worker 不接受 memory） |
+| `unknown queue type: banana` | 报错会列出已注册实现（`memory` / `redis`）；`queue.type` 缺省默认 `redis`（memory 是显式开发选项） |
 | `auth enabled but no api_keys configured` | 开了 `auth.enabled` 却没配 `auth.api_keys` |
 | `address already in use` | `server.addr`（默认 `:8080`）或 `websocket.addr`（默认 `:8081`）被占用，改端口或停掉占用进程 |
 | `invalid config` | YAML 语法错误，错误信息会带行号/字段 |

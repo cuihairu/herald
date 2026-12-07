@@ -176,7 +176,7 @@ metrics:
   sample_interval: 10s
   retention: 24h
 
-# 队列配置
+# 队列配置（queue.type 缺省默认 redis 且必须配 queue.redis.addr；单机开发显式 memory）
 queue:
   type: memory
   size: 10000

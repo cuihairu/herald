@@ -158,11 +158,15 @@ routes:
     - log
 
 # Queue configuration
+# An omitted queue.type defaults to redis (multi-replica form, design §2.5):
+# it then requires queue.redis.addr, and heraldd refuses to start without it
+# rather than falling back silently. Keep the explicit memory type below for
+# single-process development.
 queue:
-  type: memory          # memory | redis
+  type: memory          # memory | redis (default when omitted: redis)
   size: 10000           # queue capacity
   workers: 0            # number of local workers (0 = auto, default CPU cores*2+1)
-  # redis:              # required when type=redis
+  # redis:              # required when type=redis (addr must be set)
   #   addr: "localhost:6379"
   #   password: ""      # optional
   #   db: 0             # optional
@@ -379,7 +383,7 @@ providers:
 
 | Field | Type | Default | Notes |
 |------|------|--------|------|
-| `type` | string | `memory` | Queue type: `memory` (single machine) or `redis` (distributed) |
+| `type` | string | `redis` | Queue type: `memory` (single machine) or `redis` (distributed). Omitted = `redis`, which requires `queue.redis.addr` — heraldd refuses to start without it |
 | `size` | int | `10000` | Queue capacity |
 | `workers` | int | `CPU*2+1` | Local worker concurrency |
 
@@ -390,8 +394,8 @@ internal command timeout); configuring it has no effect.
 
 | Scenario | queue.type | Notes |
 |------|-----------|------|
-| Single-machine development/small scale | `memory` | All workers in the same process |
-| Distributed/high availability | `redis` | Scheduler and workers can be deployed independently |
+| Single-machine development/small scale | `memory` (explicit) | All workers in the same process; the zero-config library default (`config.Default`) |
+| Distributed/high availability | `redis` (the default when `queue.type` is omitted) | Scheduler and workers can be deployed independently; `queue.redis.addr` is mandatory |
 
 ### Redis queue requirements
 

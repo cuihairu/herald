@@ -286,7 +286,7 @@ graph TB
 
 ### 部署模式
 
-**单机**（memory 队列，所有 Worker 在同一进程内）：
+**单机**（显式 `memory` 队列——开发选项；`queue.type` 缺省默认 `redis`，此时必须配置 `queue.redis.addr`）：
 
 ```yaml
 queue:

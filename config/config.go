@@ -566,8 +566,12 @@ func Load(path string) (*Config, error) {
 	if cfg.WebSocket.MaxMessageSize <= 0 {
 		cfg.WebSocket.MaxMessageSize = 1 << 20
 	}
+	// Design §2.5: an omitted queue.type resolves to redis — multi-replica
+	// deployment is the target form, and a missing queue.redis.addr must
+	// fail startup (the queue factory refuses), never fall back to a
+	// single-process memory queue silently.
 	if cfg.Queue.Type == "" {
-		cfg.Queue.Type = "memory"
+		cfg.Queue.Type = "redis"
 	}
 	if cfg.Queue.Size == 0 {
 		cfg.Queue.Size = 10000
@@ -658,6 +662,11 @@ func Default() *Config {
 			"error": {},
 		},
 		LevelRoutes: make(map[string][]string),
+		// memory, not redis: Default is the library/embedded zero config
+		// (single-process dev — quickstart, SDK hosts, tests). The yaml
+		// deployment default is redis, set by Load for an omitted
+		// queue.type (design §2.5); an in-process queue needs no
+		// connection config, so it stays the safe zero value here.
 		Queue: QueueConfig{
 			Type:    "memory",
 			Size:    10000,
