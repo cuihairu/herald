@@ -99,6 +99,15 @@ Phase 0-9 与受众层三阶段全部收官。事实底稿、差异与留批拍�
 - [ ] APP-M6-00 [P2] 有具体集成需求时先定稿签名协议。明确威胁模型、签名密钥与 Bearer 凭证的关系、轮换行为、签名覆盖字段和多实例重放语义。
 - [ ] APP-M6-01 [P2] 按定稿协议实现 per-app 签名开关和接入文档。验收覆盖合法签名、缺签名、过期、重放及密钥轮换。
 
+### ORG 多租户层（2026-12-18 用户令：团队共享；设计 docs/design/app-platform.md §10）
+
+- [ ] APP-T1-01 [P1] orgs/org_members 双库迁移 + org CRUD + 成员邀请/改角色/移除 API；验收：非成员访问 404 不泄漏存在性、角色越权 403、双方言迁移测试真机跑通（pg compose + sqlite）
+- [ ] APP-T1-02 [P1] apps 挂 org（org_id 可空，NULL=个人存量语义不变）+ consoleAppForCaller 判定扩 org_members 分支（查询失败 fail-closed）；验收：viewer 写 403、developer 不可成员管理、非成员 404、个人 app 全量回归绿
+- [ ] APP-T1-03 [P2] Dashboard 组织切换器（个人/各 org）+ 成员管理页；vitest 覆盖角色渲染与越权臂
+- [ ] APP-T2-01 [P1] 跨 AppID 聚合统计 GET /api/v1/console/orgs/{org}/stats?window=24h|7d：复用 M4-01 聚合（app_id IN org apps）+ per-app 分解；验收 PG/sqlite 固定窗一致 + 非 org 成员 404 + 口径锚 M3-00
+- [ ] APP-T2-02 [P2] Dashboard 组织总览页：跨 app KPI（带环比）+ 趋势堆叠 + per-app 排行（量/失败率）；复用 M4-03 组件与下钻跳转
+- [ ] APP-T3-01 [P2] core/brief org 模式：汇总头+per-app 段；收件人默认 owner+admin（不配置即两人），org 可另配接收人（org_brief_recipients 预留）；org_briefs 台账 UNIQUE(org_id, window_until) 防跨副本重复投递；预览只渲染不发送
+
 ### MQ 门面落地（2026-12-07 用户令：api 水平扩展 + 队列门面化，默认 redis 可替换）
 
 - [x] APP-Q-001 [P1] 队列门面契约收编：默认实现切 redis（`queue.type` 缺省 redis + addr 校验启动失败不静默回落）、工厂报错列出已注册实现、memory 保留为显式开发选项；测试钉住三条验收口径（docs/design/app-platform.md §2.5）。(2026-12-08，ff54906 随本席提交：**两级默认值拍板**——§2.5「缺省 redis」落 config.Load（yaml 部署面），config.Default()（库/嵌入式零配置）保持 memory：quickstart 守卫测试与 herald_test 六处 Default() 调用点依赖单进程零配置、CI 无 redis，且设计明文保留 memory 为显式开发选项；**addr 校验落工厂单点** NewRedisQueue 顶部（serve/worker/herald.New 三路全过工厂，库路径不经 Validate），报错逐字含 `queue.redis.addr` 键并指引 `queue.type: memory` 开发出口；**顺带删除 addr==""→localhost:6379 静默回退**——共享机 6379 可能是无关进程的 redis（坑 9 同型），回退正是 §2.5 要禁的行为；工厂未知名报错 `unknown queue type: %s (registered: memory, redis)`，实现名集中 registeredTypes 切片供 APP-Q-002 注册表化直接消费；**验收四腿**：真二进制缺 queue 段 exit 1 报错含 queue.redis.addr + 显式 memory liveness 200（build/q001/evidence.txt 两腿）、单测钉缺省解析/显式 memory 保留/缺 addr 拒建/未知名报错清单四条；文档六处对齐（configuration en/zh 队列段+缺省两处、deployment en/zh 单机/分布式、troubleshooting en/zh、README en/zh、config.yaml 注释）；**门禁四腿全绿** SUITE/NETNS/MERGE/GATE=0、8412 块、37 零块全台账豁免无新增、equivalent 100%；**新坑**：首轮门禁 GATE_EXIT=1 暴露 24 个 serve.go 错误臂失照——TestServeCmdStartupFailures/TestServeCmdConfigErrors 的最小配置表无 queue 段，缺省翻 redis 后各 case 在队列工厂先死、exit 1 断言照绿，属「exit-code-only 测试掩护覆盖静默流失」，修法=共用前缀声明 queue: memory 让各 case 够到自己目标臂 + 新增 "redis queue without addr" case 钉 §2.5 拒起本身，已入 lessons)

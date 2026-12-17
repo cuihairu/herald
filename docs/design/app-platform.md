@@ -463,3 +463,54 @@ apps/                      # 移动端（原生三端，每端独立工程）
 - 在线 sqlite→PG 迁移工具：存量用户用 pgloader 一次性自迁，不开发迁移器。
 - 跨端移动框架（Flutter/React Native/uni-app/KMP）：用户令 2026-12-04，三端一律原生。
 - 鸿蒙兼容 HarmonyOS 4 及以下（可跑 APK 的版本）：只做 HarmonyOS NEXT 纯血 ArkTS，双工程不维护。
+
+---
+
+## 10. 组织多租户（2026-12-18 用户令：团队共享）
+
+对标 Vercel Teams / GitHub Orgs 的「组织拥有资源、成员按角色共享」。与 Novu/Knock 通知分组键 "tenant" 概念无关，本层统一命名 org 避免撞名。
+
+### 10.1 数据模型（双方言迁移，纪律同 §3.2）
+
+- `orgs`：`org_id TEXT PK`（`org_` 前缀，复用 M1-03 crockford 生成器）、`name TEXT NOT NULL`、`created_by TEXT NOT NULL`（username）、`created_at BIGINT NOT NULL`
+- `org_members`：`(org_id, user_id)` 复合主键、`role TEXT NOT NULL`（owner|admin|developer|viewer）、`created_at`；两侧 FK ON DELETE CASCADE
+- `apps` 增列 `org_id TEXT NULL REFERENCES orgs(org_id)`：NULL=个人 app（owner_user_id 语义原样，存量零迁移），非空=归组织
+- 拍板（2026-12-18）：角色四档够用，不做 org 内 per-app 细粒度 ACL
+
+### 10.2 角色权限矩阵
+
+| 动作 | owner | admin | developer | viewer |
+|---|---|---|---|---|
+| 看统计/历史/简报 | ✅ | ✅ | ✅ | ✅ |
+| 建 app / 轮换吊销凭证 | ✅ | ✅ | ✅ | ❌ |
+| 成员管理 / 删 app | ✅ | ✅ | ❌ | ❌ |
+| 删组织 | ✅ | ❌ | ❌ | ❌ |
+
+### 10.3 鉴权改造（唯一触点）
+
+M2-03 的 `consoleAppForCaller` owner 门扩一条分支：`app.org_id` 非空 → 查 `org_members(org_id, caller)` 取角色判权；NULL 走原 owner 路径。个人 app 与全部现有测试零改动。投递链、队列、provider 全不动。成员关系查询失败 fail-closed（拒绝而非放行）。
+
+### 10.4 跨 AppID 聚合统计
+
+`GET /api/v1/console/orgs/{org}/stats?window=24h|7d`
+
+- 复用 M4-01 `AppDeliveryStats` 聚合，过滤从单 app 改 `app_id IN (SELECT app_id FROM apps WHERE org_id = ?)`
+- 响应增 per-app 分解（逐 app total/delivered/failed/success_rate）
+- 口径/时区/环比沿用 M3-00 与 M4-03（24h 带前窗环比、7d 仅趋势）
+- 鉴权 = org_members viewer 及以上；非成员 404 不泄漏存在性
+
+### 10.5 组织级简报（拍板 2026-12-18：不配置默认发 owner+admin）
+
+- `core/brief` 增 org 模式：汇总头（组织全量指标+环比）+ per-app 段落（复用 §5.2 文案）
+- 收件人默认 = org owner + admin；org 可显式配置额外接收人（`org_brief_recipients` 预留字段）
+- 去重台账：`org_briefs UNIQUE(org_id, window_until)` 与 app_briefs 同型，跨副本语义同 §5.3
+- per-org 开关（默认关）+ 预览只渲染不发送
+
+### 10.6 Dashboard
+
+- 侧栏组织切换器（个人 / 各 org）+ 成员管理页（邀请 / 改角色 / 移除）
+- 组织总览页：跨 app KPI 卡（带环比）+ 渠道堆叠趋势 + per-app 排行（量/失败率），复用 M4-03 图表组件与下钻跳转
+
+### 10.7 明确不做（首版）
+
+- org 内 per-app 细粒度 ACL（四档角色够用）；跨 org 聚合；计费/配额按 org；org 级 API key（凭证仍挂 app 不挂 org）
